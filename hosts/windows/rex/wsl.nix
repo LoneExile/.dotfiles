@@ -5,4 +5,5 @@
 in {
   networking.hostName = "rex-wsl";
   dotfiles.wsl.sshPort = wsl.sshPort;
+  dotfiles.wsl.rocm.enable = true;
 }
