@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Render the bundle that win-sync (hosts/windows/win-sync.sh) sends to a Windows host.
 
-    win-render.py REPO NAME STAGE SSH_SETTINGS TERN_DIR TARGET_ADDRESS MAC_LINE [ALLOW]
+    win-render.py REPO NAME STAGE SSH_SETTINGS TERN_DIR TARGET_ADDRESS MAC_LINE [ALLOW [WSL_JSON]]
 
 REPO is the dotfiles checkout, NAME the host (hosts/windows/NAME/), STAGE the bundle directory,
 SSH_SETTINGS the Mac's programs.ssh.settings as JSON (nix eval --json), TERN_DIR the Mac's Tern directory
 (its host list `hosts` and its pins `known_hosts`), TARGET_ADDRESS the Windows host's address and MAC_LINE
-the Mac's own Tern line, <user>@<endpoint id><tab><name>, ALLOW the raw WSL_ALLOW_SUBNETS (comma-separated
-subnets; checked here: when bad the bundle holds "allow": [] and the exit status is 3). win-sync writes the secret files first
-(omp/env, ssh/id_ed25519 and its .pub); this script writes everything else, and files.tsv, the table
+the Mac's own Tern line, <user>@<endpoint id><tab><name>, ALLOW the raw WSL_ALLOW_SUBNETS (separated by commas
+and/or whitespace; checked here: when bad the bundle holds "allow": [] and the exit status is 3). win-sync writes the secret files first
+(omp/env, ssh/id_ed25519 and its .pub); WSL_JSON is the host's wsl.json as the commit the guest is
+built from holds it (default: the working tree's); this script writes everything else, and files.tsv, the table
 apply.ps1 installs from:
 
     omp/config.yml, omp/models.yml   the repo copies (home/omp/)
@@ -221,27 +222,29 @@ class AllowError(Exception):
 
 
 def parse_allow(raw):
-    """The subnets of WSL_ALLOW_SUBNETS (comma-separated), or AllowError. Nothing wide: no unspecified address, no /0, no IPv4 prefix
-    shorter than /8, no IPv6 prefix shorter than /32, no empty entry."""
+    """The subnets of WSL_ALLOW_SUBNETS (separated by commas and/or whitespace), as canonical networks (a host route stays a bare
+    address), or AllowError. Nothing wide: no unspecified address, no /0, no IPv4 prefix shorter than /8, no IPv6 prefix shorter
+    than /32, no empty entry between commas."""
     if not raw.strip():
         raise AllowError("WSL_ALLOW_SUBNETS is unset or empty")
     out = []
-    for tok in raw.split(","):
-        tok = "".join(tok.split())
-        if not tok:
+    for entry in raw.split(","):
+        toks = entry.split()
+        if not toks:
             raise AllowError("WSL_ALLOW_SUBNETS has an empty entry")
-        try:
-            net = ipaddress.ip_network(tok, strict=False)
-        except ValueError:
-            raise AllowError(f"WSL_ALLOW_SUBNETS entry {tok!r} is not an address or subnet")
-        if net.network_address.is_unspecified or net.prefixlen < (8 if net.version == 4 else 32):
-            raise AllowError(f"WSL_ALLOW_SUBNETS entry {tok!r} is too wide (want /8 or longer for IPv4, /32 or longer for IPv6)")
-        out.append(tok)
+        for tok in toks:
+            try:
+                net = ipaddress.ip_network(tok, strict=False)
+            except ValueError:
+                raise AllowError(f"WSL_ALLOW_SUBNETS entry {tok!r} is not an address or subnet")
+            if net.network_address.is_unspecified or net.prefixlen < (8 if net.version == 4 else 32):
+                raise AllowError(f"WSL_ALLOW_SUBNETS entry {tok!r} is too wide (want /8 or longer for IPv4, /32 or longer for IPv6)")
+            out.append(str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net))
     return out
 
 
 def wslconfig_text(cfg):
-    lines = ["[wsl2]", "networkingMode=mirrored"]
+    lines = ["[wsl2]", "networkingMode=mirrored", "guiApplications=false"]
     for key in ("memory", "swap", "processors"):
         value = (cfg.get("wslconfig") or {}).get(key)
         if value is not None:
@@ -249,10 +252,11 @@ def wslconfig_text(cfg):
     return "\n".join(lines) + "\n\n[general]\ninstanceIdleTimeout=-1\n"
 
 
-def render_wsl(repo, name, stage, allow_raw):
+def render_wsl(repo, name, stage, allow_raw, wsl_json=None):
     """The wsl step's files, or nothing when the host has no wsl.json. Returns the files.tsv rows and the
     AllowError of a bad ALLOW (the bundle then holds "allow": [])."""
-    src = repo / "hosts" / "windows" / name / "wsl.json"
+    # wsl_json: the file as it is at the commit the guest is built from (win-sync passes it); else the working tree's.
+    src = wsl_json or repo / "hosts" / "windows" / name / "wsl.json"
     if not src.is_file():
         return [], None
     cfg = json.loads(src.read_text())
@@ -269,7 +273,7 @@ def render_wsl(repo, name, stage, allow_raw):
     return [("file", "wsl/wslconfig", "~/.wslconfig")], bad
 
 
-def render(repo, name, stage, ssh_settings, tern_dir, target_address, mac_line, allow_raw=""):
+def render(repo, name, stage, ssh_settings, tern_dir, target_address, mac_line, allow_raw="", wsl_json=None):
     host = repo / "hosts" / "windows" / name
     if not host.is_dir():
         raise RenderError(f"no host directory {host}")
@@ -313,19 +317,20 @@ def render(repo, name, stage, ssh_settings, tern_dir, target_address, mac_line, 
         ("secret", "ssh/id_ed25519", "~/.ssh/id_ed25519"),
         ("file", "ssh/id_ed25519.pub", "~/.ssh/id_ed25519.pub"),
     ]
-    wsl_rows, bad_allow = render_wsl(repo, name, stage, allow_raw)
+    wsl_rows, bad_allow = render_wsl(repo, name, stage, allow_raw, wsl_json)
     rows += wsl_rows
     (stage / "files.tsv").write_text("".join("\t".join(r) + "\n" for r in rows))
     return bad_allow
 
 
 def main(argv):
-    if len(argv) not in (8, 9):
-        print("usage: win-render.py REPO NAME STAGE SSH_SETTINGS TERN_DIR TARGET_ADDRESS MAC_LINE [ALLOW]", file=sys.stderr)
+    if len(argv) not in (8, 9, 10):
+        print("usage: win-render.py REPO NAME STAGE SSH_SETTINGS TERN_DIR TARGET_ADDRESS MAC_LINE [ALLOW [WSL_JSON]]", file=sys.stderr)
         return 2
     repo, name, stage, ssh_settings, tern_dir = (Path(a) for a in argv[1:6])
     try:
-        bad = render(repo, str(name), stage, ssh_settings, tern_dir, argv[6], argv[7], argv[8] if len(argv) == 9 else "")
+        bad = render(repo, str(name), stage, ssh_settings, tern_dir, argv[6], argv[7], argv[8] if len(argv) > 8 else "",
+                     Path(argv[9]) if len(argv) == 10 else None)
     except (RenderError, OSError, ValueError) as e:
         print(f"win-sync: {e}", file=sys.stderr)
         return 1

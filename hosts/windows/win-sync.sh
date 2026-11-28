@@ -14,7 +14,7 @@
 # the host reports drift instead, and a host with no key in the vault yet is an error.
 #
 # A host with a wsl.json also needs WSL_ALLOW_SUBNETS in ~/.config/dotfiles/win-sync-NAME.env on this Mac: the
-# comma-separated subnets that may reach its WSL guest (never in the repo). Unset, empty, or holding an entry that
+# subnets (separated by commas and/or whitespace) that may reach its WSL guest (never in the repo). Unset, empty, or holding an entry that
 # does not parse, a /0, an IPv4 prefix shorter than /8, an IPv6 one shorter than /32 or an empty entry, it is an error, the bundle still goes with "allow": [] (the host then opens no firewall
 # rule for WSL), and the exit status is 1.
 #
@@ -108,12 +108,21 @@ if [ -f "$hostdir/wsl.json" ]; then
     raw=${raw#\"}
   fi
 fi
+# The WSL guest is built from the committed tree, so its wsl.json is read at that commit too: both halves (the files the
+# renderer writes and the source the guest builds) come from the one rev.
+rev="" wsl_json=""
+if [ -f "$hostdir/wsl.json" ]; then
+  rev=$(git -C "$repo" rev-parse --verify -q HEAD) || die "$repo has no commit to ship to the WSL guest (git archive HEAD)"
+  git -C "$repo" show "$rev:hosts/windows/$name/wsl.json" >"$work/wsl.json" 2>/dev/null ||
+    die "hosts/windows/$name/wsl.json is not committed at ${rev:0:12}: commit it first (the guest is built from the commit)"
+  wsl_json=$work/wsl.json
+fi
 # win-render.py checks the subnets (exit 3: it rendered the bundle with "allow": [] and said why).
-python3 "$repo/hosts/windows/win-render.py" "$repo" "$name" "$stage" "$work/ssh-settings.json" "$tern_dir" "$addr" "$mac_line" "$raw"
+python3 "$repo/hosts/windows/win-render.py" "$repo" "$name" "$stage" "$work/ssh-settings.json" "$tern_dir" "$addr" "$mac_line" "$raw" ${wsl_json:+"$wsl_json"}
 case $? in
   0) ;;
   3) allow_bad=1
-     printf 'win-sync: error: fix WSL_ALLOW_SUBNETS in %s (comma-separated subnets, e.g. 10.0.10.0/24); the bundle goes with no allowed subnet, so the host opens no firewall rule for WSL\n' "${envfile:-~/.config/dotfiles/win-sync-$name.env}" >&2 ;;
+     printf 'win-sync: error: fix WSL_ALLOW_SUBNETS in %s (comma-separated subnets, e.g. 192.0.2.0/24); the bundle goes with no allowed subnet, so the host opens no firewall rule for WSL\n' "${envfile:-~/.config/dotfiles/win-sync-$name.env}" >&2 ;;
   *) exit 1 ;;
 esac
 
@@ -123,9 +132,14 @@ for n in $names; do
   cp -Rp "$src/$n" "$stage/skills/$n" || die "cannot copy the skill $n"
 done
 # Windows' tar cannot make symbolic links for this user; vm-sync leaves out the ones that leave a skill, too.
+# Removing a link changes its directory's modification time, which skills.tar records: put that time back, or a skill
+# that holds a link would pack differently each time (and be unpacked again on every sync).
 while IFS= read -r l; do
   printf 'win-sync: leaving out the symbolic link %s\n' "${l#"$stage/skills/"}" >&2
+  d=${l%/*}
+  touch -r "$d" "$work/mtime.ref" || die "cannot read the time of $d"
   rm -f "$l"
+  touch -r "$work/mtime.ref" "$d" || die "cannot restore the time of $d"
 done < <(find "$stage/skills" -type l)
 # shellcheck disable=SC2086 # one skill name per line
 printf '%s\n' $names >"$stage/skills.txt"
@@ -141,12 +155,11 @@ if [ -f "$hostdir/wsl.json" ]; then
     die "no usable public key of this Mac at $macpub for the WSL guest's root (set WIN_SYNC_MAC_PUBKEY to another .pub file)"
   cat "$macpub" >"$wp/authorized_keys" || die "cannot copy the Mac's public key"
 
-  rev=$(git -C "$repo" rev-parse --verify -q HEAD) || die "$repo has no commit to ship to the WSL guest (git archive HEAD)"
   dirty=$(git -C "$repo" status --porcelain --untracked-files=no | sed 's/^...//' | head -n 3 | paste -sd, - | sed 's/,/, /g')
   if [ -n "$dirty" ]; then
     printf 'warn: uncommitted changes (%s) are not shipped to the WSL guest, only the commit %s\n' "$dirty" "${rev:0:12}"
   fi
-  git -C "$repo" archive --format=tar HEAD >"$wp/src.tar" || die "git archive HEAD failed"
+  git -C "$repo" archive --format=tar "$rev" >"$wp/src.tar" || die "git archive $rev failed"
   printf '%s\n' "$rev" >"$wp/src.rev"
 
   # Deterministic: a fixed order, owner 0, and the skills' own modification times, so that the same skills hash the same.

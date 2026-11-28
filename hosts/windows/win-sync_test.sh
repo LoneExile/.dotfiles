@@ -105,7 +105,7 @@ JSON
   ln -s /etc/hosts "$T/skills/alpha/outside"
   echo '# beta' >"$T/skills/beta/SKILL.md"
   echo 'not a skill' >"$T/skills/notes/README.md"
-  set_allow "10.0.10.122, 10.0.10.0/24"
+  set_allow "198.51.100.122, 198.51.100.0/24"
   export STUB_STATE=$S WIN_SYNC_TERN_DIR=$T/tern SYNC_SKILLS_SRC=$T/skills
   export HOME=$T_HOME TMPDIR=$T/tmp PATH=$T_SHIM:$PATH
 }
@@ -257,11 +257,11 @@ test_the_bundle_holds_wsl_json_with_the_image_hash_and_allow() {
   sync
   assert_rc "sync" "$rc" 0
   assert_eq "the image sha256 is the host file's" "$(jq -r .image.sha256 "$ROOT/hosts/windows/rex/wsl.json")" "$(jq -r .image.sha256 "$T/b/wsl.json")"
-  assert_eq "allow is the env file's list, spaces trimmed" '["10.0.10.122","10.0.10.0/24"]' "$(jq -c .allow "$T/b/wsl.json")"
+  assert_eq "allow is the env file's list, spaces trimmed" '["198.51.100.122","198.51.100.0/24"]' "$(jq -c .allow "$T/b/wsl.json")"
   assert_eq "the rest of the host file is kept" "$(jq -c 'del(.allow, .flake)' "$T/b/wsl.json")" "$(jq -c . "$ROOT/hosts/windows/rex/wsl.json")"
   assert_eq "the flake is NAME-wsl" "rex-wsl" "$(jq -r .flake "$T/b/wsl.json")"
   assert_eq ".wslconfig is delivered through files.tsv" "file	wsl/wslconfig	~/.wslconfig" "$(grep wslconfig "$T/b/files.tsv")"
-  assert_eq ".wslconfig content" "$(printf '[wsl2]\nnetworkingMode=mirrored\n\n[general]\ninstanceIdleTimeout=-1\n')" "$(cat "$T/b/wsl/wslconfig")"
+  assert_eq ".wslconfig content" "$(printf '[wsl2]\nnetworkingMode=mirrored\nguiApplications=false\n\n[general]\ninstanceIdleTimeout=-1\n')" "$(cat "$T/b/wsl/wslconfig")"
 }
 
 test_without_allowed_subnets_the_bundle_still_goes_with_an_empty_allow_and_the_sync_fails() {
@@ -282,7 +282,7 @@ test_without_allowed_subnets_the_bundle_still_goes_with_an_empty_allow_and_the_s
 test_a_bad_allowed_subnet_is_refused_whatever_the_other_entries() {
   world
   local v
-  for v in "" "0.0.0.0/0" "::/0" "10.0.10.122,0.0.0.0/0" "::/0,10.0.10.122" "0.0.0.0" "::" "10.0.0.0/00" "0.0.0.0/1" "::/1" "10.0.0.0/33" "abc" "dead" "10.0.10.122,,10.0.10.0/24" "10.0.10.122," "," " " "not-an-address"; do
+  for v in "" "0.0.0.0/0" "::/0" "198.51.100.122,0.0.0.0/0" "::/0,198.51.100.122" "0.0.0.0" "::" "10.0.0.0/00" "0.0.0.0/1" "::/1" "10.0.0.0/33" "abc" "dead" "198.51.100.122,,198.51.100.0/24" "198.51.100.122," "," " " "not-an-address"; do
     set_allow "$v"
     sync
     assert_rc "[$v]" "$rc" 1
@@ -290,10 +290,57 @@ test_a_bad_allowed_subnet_is_refused_whatever_the_other_entries() {
     assert_eq "[$v] allow is empty" '[]' "$(jq -c .allow "$T/b/wsl.json")"
     assert_has "[$v] the bundle is still sent" "$S/calls" "scp"
   done
-  printf 'WSL_ALLOW_SUBNETS="10.0.10.122"\n' >"$T_HOME/.config/dotfiles/win-sync-rex.env"
+  printf 'WSL_ALLOW_SUBNETS="198.51.100.122"\n' >"$T_HOME/.config/dotfiles/win-sync-rex.env"
   sync
   assert_rc "a quoted value" "$rc" 0
-  assert_eq "allow" '["10.0.10.122"]' "$(jq -c .allow "$T/b/wsl.json")"
+  assert_eq "allow" '["198.51.100.122"]' "$(jq -c .allow "$T/b/wsl.json")"
+}
+
+test_allowed_subnets_may_be_separated_by_commas_whitespace_or_both_and_come_out_canonical() {
+  world
+  local v
+  for v in "198.51.100.122 198.51.100.0/24" "198.51.100.122,198.51.100.0/24" "198.51.100.122, 198.51.100.0/24" "  198.51.100.122   198.51.100.0/24  " "198.51.100.122 ,198.51.100.0/24"; do
+    set_allow "$v"
+    sync
+    assert_rc "[$v]" "$rc" 0
+    assert_eq "[$v] allow" '["198.51.100.122","198.51.100.0/24"]' "$(jq -c .allow "$T/b/wsl.json")"
+  done
+  set_allow "198.51.100.5/24 2001:db8::1/64 198.51.100.7/32"
+  sync
+  assert_rc "non-canonical input" "$rc" 0
+  assert_eq "a network is rendered as its canonical network, a host route as the bare address" '["198.51.100.0/24","2001:db8::/64","198.51.100.7"]' "$(jq -c .allow "$T/b/wsl.json")"
+}
+
+test_wsl_json_is_read_at_the_commit_the_guest_is_built_from() {
+  world
+  frepo true
+  jq '.sshPort = 2299 | .llm.port = 8099' "$FR/hosts/windows/rex/wsl.json" >"$T/dirty.json"
+  cp "$T/dirty.json" "$FR/hosts/windows/rex/wsl.json"
+  sync
+  assert_rc "sync with an uncommitted edit of wsl.json" "$rc" 0
+  assert_eq "the bundle holds the committed sshPort" "2222" "$(jq -r .sshPort "$T/b/wsl.json")"
+  assert_eq "the bundle holds the committed llm port" "8090" "$(jq -r .llm.port "$T/b/wsl.json")"
+  git -C "$FR" rm -q --cached hosts/windows/rex/wsl.json
+  git -C "$FR" -c user.name=t -c user.email=t@t commit -q -m untrack
+  : >"$S/calls"
+  sync
+  assert_rc "wsl.json not at HEAD" "$rc" 1
+  assert_has "says it is not committed" "$T/err" "is not committed"
+  assert_lacks "nothing is sent" "$S/calls" "scp"
+}
+
+test_the_skills_tar_is_the_same_on_every_run_even_when_a_skill_holds_a_link() {
+  world
+  frepo false
+  sync
+  assert_rc "first" "$rc" 0
+  assert_has "the link is left out" "$T/err" "leaving out the symbolic link alpha/outside"
+  local first
+  first=$(shasum -a 256 <"$(payload)/skills.tar")
+  sleep 2
+  sync
+  assert_rc "second" "$rc" 0
+  assert_eq "the same skills.tar" "$first" "$(shasum -a 256 <"$(payload)/skills.tar")"
 }
 
 test_a_host_without_wsl_json_gets_no_wsl_step() {
@@ -310,7 +357,7 @@ test_wslconfig_adds_memory_swap_and_processors_only_when_set() {
   echo '{"distro":"D","wslconfig":{"memory":"16GB","swap":null,"processors":8}}' >"$R/hosts/windows/x/wsl.json"
   render
   assert_rc "render, no allowed subnet" "$rc" 3
-  assert_eq "the file" "$(printf '[wsl2]\nnetworkingMode=mirrored\nmemory=16GB\nprocessors=8\n\n[general]\ninstanceIdleTimeout=-1\n')" "$(cat "$T/stage/wsl/wslconfig")"
+  assert_eq "the file" "$(printf '[wsl2]\nnetworkingMode=mirrored\nguiApplications=false\nmemory=16GB\nprocessors=8\n\n[general]\ninstanceIdleTimeout=-1\n')" "$(cat "$T/stage/wsl/wslconfig")"
   assert_eq "allow defaults to empty" '[]' "$(jq -c .allow "$T/stage/wsl.json")"
 }
 
