@@ -58,6 +58,12 @@ STUB
   chmod +x "$T/stub"
 }
 
+# set_allow VALUE: the host's env file on the Mac (~/.config/dotfiles/win-sync-rex.env), WSL_ALLOW_SUBNETS=VALUE.
+set_allow() {
+  mkdir -p "$T_HOME/.config/dotfiles"
+  printf 'OTHER=1\nWSL_ALLOW_SUBNETS=%s\n' "$1" >"$T_HOME/.config/dotfiles/win-sync-rex.env"
+}
+
 # world: the stubs, a vault with OMP_ENV, the Mac's SSH settings, Tern pins and a skills library.
 world() {
   S=$T/st
@@ -89,6 +95,7 @@ JSON
   ln -s /etc/hosts "$T/skills/alpha/outside"
   echo '# beta' >"$T/skills/beta/SKILL.md"
   echo 'not a skill' >"$T/skills/notes/README.md"
+  set_allow "10.0.10.122, 10.0.10.0/24"
   export STUB_STATE=$S WIN_SYNC_TERN_DIR=$T/tern SYNC_SKILLS_SRC=$T/skills
   export HOME=$T_HOME TMPDIR=$T/tmp PATH=$T_SHIM:$PATH
 }
@@ -107,7 +114,7 @@ test_the_bundle_holds_every_file_files_tsv_installs() {
   assert_rc "sync" "$rc" 0
   assert_eq "every source of files.tsv is in the bundle" "" \
     "$(cut -f2 "$T/b/files.tsv" | while read -r s; do [ -f "$T/b/$s" ] || echo "$s"; done)"
-  assert_eq "the destinations" "~/.omp/agent/config.yml ~/.omp/agent/models.yml ~/.omp/agent/mcp.json ~/.omp/.env ~/.omp/plugins/package.json ~/.omp/plugins/bun.lock ~/.omp/plugins/omp-plugins.lock.json %APPDATA%/Tern/settings.json ~/.ssh/config ~/.ssh/id_ed25519 ~/.ssh/id_ed25519.pub" \
+  assert_eq "the destinations" "~/.omp/agent/config.yml ~/.omp/agent/models.yml ~/.omp/agent/mcp.json ~/.omp/.env ~/.omp/plugins/package.json ~/.omp/plugins/bun.lock ~/.omp/plugins/omp-plugins.lock.json %APPDATA%/Tern/settings.json ~/.ssh/config ~/.ssh/id_ed25519 ~/.ssh/id_ed25519.pub ~/.wslconfig" \
     "$(cut -f3 "$T/b/files.tsv" | tr '\n' ' ' | sed 's/ $//')"
   assert_eq "the two secrets are mode secret" "~/.omp/.env ~/.ssh/id_ed25519" \
     "$(awk -F'\t' '$1=="secret"{print $3}' "$T/b/files.tsv" | tr '\n' ' ' | sed 's/ $//')"
@@ -233,6 +240,67 @@ test_the_hosts_exit_code_is_the_syncs() {
   echo 1 >"$S/remote-rc"
   sync
   assert_rc "sync" "$rc" 1
+}
+
+test_the_bundle_holds_wsl_json_with_the_image_hash_and_allow() {
+  world
+  sync
+  assert_rc "sync" "$rc" 0
+  assert_eq "the image sha256 is the host file's" "$(jq -r .image.sha256 "$ROOT/hosts/windows/rex/wsl.json")" "$(jq -r .image.sha256 "$T/b/wsl.json")"
+  assert_eq "allow is the env file's list, spaces trimmed" '["10.0.10.122","10.0.10.0/24"]' "$(jq -c .allow "$T/b/wsl.json")"
+  assert_eq "the rest of the host file is kept" "$(jq -c 'del(.allow)' "$T/b/wsl.json")" "$(jq -c . "$ROOT/hosts/windows/rex/wsl.json")"
+  assert_eq ".wslconfig is delivered through files.tsv" "file	wsl/wslconfig	~/.wslconfig" "$(grep wslconfig "$T/b/files.tsv")"
+  assert_eq ".wslconfig content" "$(printf '[wsl2]\nnetworkingMode=mirrored\n\n[general]\ninstanceIdleTimeout=-1\n')" "$(cat "$T/b/wsl/wslconfig")"
+}
+
+test_without_allowed_subnets_the_bundle_still_goes_with_an_empty_allow_and_the_sync_fails() {
+  world
+  rm "$T_HOME/.config/dotfiles/win-sync-rex.env"
+  sync
+  assert_rc "unset" "$rc" 1
+  assert_has "names the variable" "$T/err" "WSL_ALLOW_SUBNETS"
+  assert_has "the bundle is still sent" "$S/calls" "scp"
+  assert_eq "allow is empty" '[]' "$(jq -c .allow "$T/b/wsl.json")"
+  assert_has "and applied" "$S/calls" "apply"
+  printf 'OTHER=1\n' >"$T_HOME/.config/dotfiles/win-sync-rex.env"
+  sync
+  assert_rc "env file without the variable" "$rc" 1
+  assert_eq "allow is empty" '[]' "$(jq -c .allow "$T/b/wsl.json")"
+}
+
+test_a_bad_allowed_subnet_is_refused_whatever_the_other_entries() {
+  world
+  local v
+  for v in "" "0.0.0.0/0" "::/0" "10.0.10.122,0.0.0.0/0" "::/0,10.0.10.122" "0.0.0.0" "::" "10.0.0.0/00" "0.0.0.0/1" "::/1" "10.0.0.0/33" "abc" "dead" "10.0.10.122,,10.0.10.0/24" "10.0.10.122," "," " " "not-an-address"; do
+    set_allow "$v"
+    sync
+    assert_rc "[$v]" "$rc" 1
+    assert_has "[$v] names the variable" "$T/err" "WSL_ALLOW_SUBNETS"
+    assert_eq "[$v] allow is empty" '[]' "$(jq -c .allow "$T/b/wsl.json")"
+    assert_has "[$v] the bundle is still sent" "$S/calls" "scp"
+  done
+  printf 'WSL_ALLOW_SUBNETS="10.0.10.122"\n' >"$T_HOME/.config/dotfiles/win-sync-rex.env"
+  sync
+  assert_rc "a quoted value" "$rc" 0
+  assert_eq "allow" '["10.0.10.122"]' "$(jq -c .allow "$T/b/wsl.json")"
+}
+
+test_a_host_without_wsl_json_gets_no_wsl_step() {
+  render_repo
+  render
+  assert_rc "render" "$rc" 0
+  assert_absent "no wsl.json" "$T/stage/wsl.json"
+  assert_absent "no .wslconfig" "$T/stage/wsl"
+  assert_lacks "nothing about wsl in files.tsv" "$T/stage/files.tsv" "wsl"
+}
+
+test_wslconfig_adds_memory_swap_and_processors_only_when_set() {
+  render_repo
+  echo '{"distro":"D","wslconfig":{"memory":"16GB","swap":null,"processors":8}}' >"$R/hosts/windows/x/wsl.json"
+  render
+  assert_rc "render, no allowed subnet" "$rc" 3
+  assert_eq "the file" "$(printf '[wsl2]\nnetworkingMode=mirrored\nmemory=16GB\nprocessors=8\n\n[general]\ninstanceIdleTimeout=-1\n')" "$(cat "$T/stage/wsl/wslconfig")"
+  assert_eq "allow defaults to empty" '[]' "$(jq -c .allow "$T/stage/wsl.json")"
 }
 
 test_apply_ps1_is_ascii() {

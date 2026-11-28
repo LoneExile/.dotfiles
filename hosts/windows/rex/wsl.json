@@ -21,5 +21,9 @@
     "memory": null,
     "swap": null,
     "processors": null
+  },
+  "gpu": {
+    "name": "AMD Radeon RX 9070 XT",
+    "minDriverVersion": "32.0.32029.2010"
   }
 }
