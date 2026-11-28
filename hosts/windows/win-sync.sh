@@ -13,6 +13,11 @@
 # only what differs; both copies of the bundle are deleted afterwards. --check changes nothing on either side:
 # the host reports drift instead, and a host with no key in the vault yet is an error.
 #
+# A host with a wsl.json also needs WSL_ALLOW_SUBNETS in ~/.config/dotfiles/win-sync-NAME.env on this Mac: the
+# comma-separated subnets that may reach its WSL guest (never in the repo). Unset, empty, or holding 0.0.0.0/0, ::/0
+# or an empty entry, it is an error, the bundle still goes with "allow": [] (the host then opens no firewall
+# rule for WSL), and the exit status is 1.
+#
 # The host key of ADDRESS must be pinned in ~/.ssh/known_hosts (StrictHostKeyChecking=yes, UpdateHostKeys=no):
 # the sync sends secrets, so it never trusts a key on first use.
 # Needs ssh, scp, secretspec (and the vault login), jq, nix, python3, ssh-keygen and /usr/bin/tar.
@@ -93,7 +98,35 @@ eid=$("$tern_bin" remote host-key --user 2>/dev/null | jq -r '.endpoint_id // em
 [[ $eid =~ ^[0-9a-f]{64}$ ]] || die "cannot read this Mac's Tern endpoint id (tern remote host-key --user)"
 mac_line="$(id -un)@$eid"$'\t'"$(hostname -s)"
 tern_dir=${WIN_SYNC_TERN_DIR:-$HOME/Library/Application Support/Tern}
-python3 "$repo/hosts/windows/win-render.py" "$repo" "$name" "$stage" "$work/ssh-settings.json" "$tern_dir" "$addr" "$mac_line" || exit 1
+# The subnets that may reach the WSL guest: a plain KEY=value line, read, never sourced.
+allow="" allow_bad=""
+if [ -f "$hostdir/wsl.json" ]; then
+  envfile=$HOME/.config/dotfiles/win-sync-$name.env
+  raw=""
+  if [ -f "$envfile" ]; then
+    raw=$(sed -n 's/^WSL_ALLOW_SUBNETS=//p' "$envfile" | tail -n 1)
+    raw=${raw%\"}
+    raw=${raw#\"}
+  fi
+  allow_bad=1
+  if [ -n "${raw//[[:space:]]/}" ]; then
+    allow_bad=""
+    IFS=, read -r -a toks <<<"$raw,"
+    for t in "${toks[@]}"; do
+      t=${t//[[:space:]]/}
+      if [ -z "$t" ] || [[ $t =~ ^(0\.0\.0\.0|::)(/0+)?$ ]] || [[ $t =~ /0+$ ]] || ! [[ $t =~ ^[0-9A-Fa-f:.]+(/[0-9]+)?$ ]]; then
+        allow_bad=1
+        break
+      fi
+      allow+="${allow:+,}$t"
+    done
+  fi
+  if [ -n "$allow_bad" ]; then
+    allow=""
+    printf 'win-sync: error: WSL_ALLOW_SUBNETS in %s is unset, empty, or holds 0.0.0.0/0, ::/0 or an empty or malformed entry (want comma-separated subnets, e.g. 10.0.10.0/24); the bundle goes with no allowed subnet, so the host opens no firewall rule for WSL\n' "$envfile" >&2
+  fi
+fi
+python3 "$repo/hosts/windows/win-render.py" "$repo" "$name" "$stage" "$work/ssh-settings.json" "$tern_dir" "$addr" "$mac_line" "$allow" || exit 1
 
 src=${SYNC_SKILLS_SRC:-$HOME/.skills-manager/skills}
 names=$(sync_skill_names "$src") || exit 1
@@ -121,4 +154,6 @@ flag=""
 ps="\$ErrorActionPreference='Continue'; \$t=Join-Path \$env:USERPROFILE '$remote.tgz'; \$d=Join-Path \$env:TEMP '$remote'; \$rc=1; try { New-Item -ItemType Directory -Force \$d | Out-Null; tar.exe -xzf \$t -C \$d; if (\$LASTEXITCODE -ne 0) { throw 'tar could not unpack the bundle' }; Remove-Item -Force \$t; powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path \$d 'apply.ps1') -Bundle \$d$flag; \$rc=\$LASTEXITCODE } catch { Write-Output ('error: ' + \$_.Exception.Message) } finally { Remove-Item -Recurse -Force -LiteralPath \$d,\$t -ErrorAction SilentlyContinue }; exit \$rc"
 # shellcheck disable=SC2029 # $ps is built here on purpose; the host's PowerShell parses it
 ssh "${sync_ssh_opts[@]}" "$target" "$ps" </dev/null
-exit $?
+rc=$?
+[ -z "$allow_bad" ] || exit 1
+exit $rc

@@ -15,6 +15,12 @@
 #            that directory is touched
 #   plugins  bun install --frozen-lockfile in ~/.omp/plugins when the manifests' hash (plugins.sha256) differs
 #            from the last install's, or node_modules is missing
+#   wsl      only with wsl.json in the bundle: the GPU driver version (drift only, never installed); WSL itself
+#            (>= 2.4.4: VirtualMachinePlatform and the pinned MSI, hash checked here; a reboot is never done: it
+#            is reported and the step stops); the pinned distro image imported when no distro of that name
+#            exists (a distro that exists is kept, never imported over or started); the per-user at-logon task
+#            dotfiles-wsl-start; the Hyper-V firewall rules dotfiles-wsl-* for the allowed subnets (none when
+#            "allow" is empty: an error line). ~/.wslconfig comes through files.tsv. Nothing is removed.
 # -Check changes nothing and prints drift for what the sync would change.
 # Exit 0, or 1 on an error, and with -Check on any drift.
 param(
@@ -24,6 +30,7 @@ param(
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
+$script:wslReady = $false
 $script:counts = @{ ok = 0; changed = 0; kept = 0; drift = 0; error = 0 }
 $state = Join-Path $env:LOCALAPPDATA 'dotfiles'
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -238,7 +245,176 @@ function Sync-Plugins {
   Say 'changed' 'omp plugins installed (bun install --frozen-lockfile)'
 }
 
-foreach ($step in 'Sync-Winget', 'Sync-Files', 'Sync-Tern', 'Sync-Skills', 'Sync-Plugins') {
+# ---- wsl step ----------------------------------------------------------------------------------------------
+
+$wslMinVersion = [version]'2.4.4'
+$wslVmCreator = '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'
+
+# wsl.exe with UTF-8 output (it writes UTF-16 otherwise). A missing wsl.exe is exit code 127, not an exception.
+function Run-Wsl([string[]]$argv) {
+  $env:WSL_UTF8 = '1'
+  try { return Run-Native 'wsl.exe' $argv } catch { return @{ Code = 127; Output = "$($_.Exception.Message)" } }
+}
+
+# The installed WSL version, or $null when `wsl.exe --version` fails (no WSL, or the inbox stub).
+function Get-WslVersion {
+  $r = Run-Wsl @('--version')
+  if ($r.Code -ne 0) { return $null }
+  if ($r.Output -match 'WSL[^:\r\n]*:\s*([0-9]+(\.[0-9]+){1,3})') { return [version]$Matches[1] }
+  return $null
+}
+
+# Download URL to the cache and return its path; the file is deleted and an error thrown unless its sha256 is SHA.
+function Get-Pinned([string]$url, [string]$sha, [string]$label) {
+  $dir = Join-Path $state 'wsl-downloads'
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $path = Join-Path $dir ($sha + '-' + [IO.Path]::GetFileName(([Uri]$url).AbsolutePath))
+  if ((Test-Path -LiteralPath $path) -and (Hash $path) -ne $sha.ToLowerInvariant()) { Remove-Item -Force -LiteralPath $path }
+  if (-not (Test-Path -LiteralPath $path)) {
+    $part = "$path.part"
+    $old = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $part } finally { $ProgressPreference = $old }
+    if ((Hash $part) -ne $sha.ToLowerInvariant()) {
+      Remove-Item -Force -LiteralPath $part
+      throw "$label from $url does not match the pinned sha256 $sha"
+    }
+    Move-Item -Force -LiteralPath $part -Destination $path
+  }
+  return $path
+}
+
+function Sync-WslGpu($cfg) {
+  $name = $cfg.gpu.name
+  $min = [version]$cfg.gpu.minDriverVersion
+  $adapter = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -eq $name }) | Select-Object -First 1
+  if (-not $adapter) { Say 'drift' "wsl gpu: no adapter named $name"; return }
+  $have = [version]$adapter.DriverVersion
+  if ($have -lt $min) { Say 'drift' "wsl gpu: driver of $name is $have, older than $min (update the AMD driver by hand)"; return }
+  Say 'ok' "wsl gpu: driver of $name is $have (>= $min)"
+}
+
+# Sets $script:wslReady when WSL is usable now; otherwise it has printed why (reboot needed, an error, or drift).
+# (A function here writes its lines to the output, so it cannot also return a value.)
+function Sync-WslInstall($cfg) {
+  $script:wslReady = $false
+  $have = Get-WslVersion
+  if ($have -and $have -ge $wslMinVersion) { Say 'ok' "wsl: version $have (>= $wslMinVersion)"; $script:wslReady = $true; return }
+  if ($Check) { Say 'drift' "wsl: $(if ($have) { "version $have is older than $wslMinVersion" } else { 'is not installed' })"; return }
+
+  $feature = Get-WindowsOptionalFeature -Online -FeatureName 'VirtualMachinePlatform'
+  if ($feature.State -eq 'EnablePending') { Say 'error' 'wsl: VirtualMachinePlatform is enabled but needs a reboot: reboot needed, then sync again'; return }
+  if ($feature.State -ne 'Enabled') {
+    $res = Enable-WindowsOptionalFeature -Online -FeatureName 'VirtualMachinePlatform' -All -NoRestart
+    if ($res.RestartNeeded) { Say 'changed' 'wsl: VirtualMachinePlatform enabled: reboot needed, then sync again (this step stops here)'; return }
+    Say 'changed' 'wsl: VirtualMachinePlatform enabled'
+  }
+  $msi = Get-Pinned $cfg.wslMsi.url $cfg.wslMsi.sha256 'the WSL MSI'
+  $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
+  if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { Say 'error' "wsl: msiexec of the WSL MSI failed (exit $($p.ExitCode))"; return }
+  if ($p.ExitCode -eq 3010) { Say 'changed' "wsl: WSL $($cfg.wslMsi.version) installed: reboot needed, then sync again (this step stops here)"; return }
+  $have = Get-WslVersion
+  if (-not $have -or $have -lt $wslMinVersion) { Say 'error' 'wsl: installed the MSI, but wsl.exe --version still fails or is too old'; return }
+  Say 'changed' "wsl: WSL $have installed"
+  $script:wslReady = $true; return
+}
+
+function Get-WslDistros {
+  $r = Run-Wsl @('-l', '-q')
+  if ($r.Code -ne 0) { throw "wsl.exe -l -q failed (exit $($r.Code)): $(Tail $r.Output)" }
+  return @(($r.Output -split "`r?`n") | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ })
+}
+
+function Sync-WslDistro($cfg) {
+  $distro = $cfg.distro
+  if (@(Get-WslDistros) -contains $distro) { Say 'kept' "wsl distro ${distro}: exists, left as it is (never imported over, started or activated here)"; return }
+  if ($Check) { Say 'drift' "wsl distro ${distro}: is not imported"; return }
+  $where = $cfg.installPath
+  $drive = if ($where) { ([string]$where).Substring(0, 1) } else { $env:SystemDrive.Substring(0, 1) }
+  $free = [math]::Floor((Get-PSDrive -Name $drive).Free / 1GB)
+  if ($free -lt $cfg.minFreeGB) { Say 'error' "wsl distro ${distro}: ${drive}: has $free GB free, need $($cfg.minFreeGB) GB"; return }
+  $image = Get-Pinned $cfg.image.url $cfg.image.sha256 'the NixOS-WSL image'
+  $argv = @('--install', '--from-file', $image, '--name', $distro, '--no-launch')
+  if ($where) { $argv += @('--location', [string]$where) }
+  $r = Run-Wsl $argv
+  if ($r.Code -ne 0) { Say 'error' "wsl distro ${distro}: import failed (exit $($r.Code)): $(Tail $r.Output)"; return }
+  Say 'changed' "wsl distro ${distro}: imported from the pinned image $($cfg.image.version) (not started)"
+}
+
+function Sync-WslStartTask($cfg) {
+  $taskName = 'dotfiles-wsl-start'
+  $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $argument = "-d $($cfg.distro) -u root -e /bin/sh -c true"
+  $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  if ($task) {
+    $a = @($task.Actions)[0]
+    $t = @($task.Triggers)[0]
+    $same = $a -and $a.Execute -ieq 'wsl.exe' -and $a.Arguments -ceq $argument -and
+      $t -and $t.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $t.UserId -ieq $user -and
+      $task.Principal.UserId -ieq $user -and $task.Principal.LogonType -eq 'Interactive'
+    if ($same) { Say 'ok' "wsl start task: $taskName runs at logon of $user"; return }
+  }
+  if ($Check) { Say 'drift' "wsl start task: $taskName is $(if ($task) { 'different' } else { 'missing' })"; return }
+  $action = New-ScheduledTaskAction -Execute 'wsl.exe' -Argument $argument
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+  Say 'changed' "wsl start task: $taskName registered (at logon of $user, no stored password)"
+}
+
+# An address as the firewall reads it back: a dotted mask becomes a prefix length, and a host route is bare.
+function Normalize-Address([string]$a) {
+  if ($a -match '^([0-9.]+)/([0-9.]+)$' -and $Matches[2].Contains('.')) {
+    $bits = 0
+    foreach ($octet in $Matches[2].Split('.')) { $bits += ([Convert]::ToString([int]$octet, 2) -replace '0', '').Length }
+    $a = "$($Matches[1])/$bits"
+  }
+  if ($a -match '^([0-9.]+)/32$') { $a = $Matches[1] }
+  return $a
+}
+
+function Sync-WslFirewallRule([string]$ruleName, [string]$display, [int]$port, [string[]]$allow) {
+  $rule = Get-NetFirewallHyperVRule -Name $ruleName -ErrorAction SilentlyContinue
+  if ($rule) {
+    $haveAddr = @($rule.RemoteAddresses | ForEach-Object { Normalize-Address ([string]$_) } | Sort-Object)
+    $wantAddr = @($allow | ForEach-Object { Normalize-Address $_ } | Sort-Object)
+    $same = ($haveAddr -join ',') -eq ($wantAddr -join ',') -and (@($rule.LocalPorts) -join ',') -eq "$port" -and
+      "$($rule.Action)" -eq 'Allow' -and "$($rule.Direction)" -eq 'Inbound' -and "$($rule.Enabled)" -eq 'True'
+    if ($same) { Say 'ok' "wsl firewall: $ruleName allows TCP $port from $($allow -join ', ')"; return }
+    if ($Check) { Say 'drift' "wsl firewall: $ruleName differs from TCP $port from $($allow -join ', ')"; return }
+    Set-NetFirewallHyperVRule -Name $ruleName -Direction Inbound -Protocol TCP -LocalPorts $port -RemoteAddresses ($allow -join ',') -Action Allow -Enabled True | Out-Null
+    Say 'changed' "wsl firewall: $ruleName set to TCP $port from $($allow -join ', ')"
+    return
+  }
+  if ($Check) { Say 'drift' "wsl firewall: $ruleName is missing"; return }
+  New-NetFirewallHyperVRule -Name $ruleName -DisplayName $display -Direction Inbound -VMCreatorId $wslVmCreator -Protocol TCP -LocalPorts $port -RemoteAddresses ($allow -join ',') -Profiles Private -Action Allow | Out-Null
+  Say 'changed' "wsl firewall: $ruleName created, TCP $port from $($allow -join ', ')"
+}
+
+function Sync-WslFirewall($cfg) {
+  $allow = @($cfg.allow | Where-Object { $_ })
+  if ($allow.Count -eq 0) {
+    Say 'error' 'wsl firewall: no allowed subnet (set WSL_ALLOW_SUBNETS in ~/.config/dotfiles/win-sync-NAME.env on the Mac): no rule is opened'
+    return
+  }
+  Sync-WslFirewallRule 'dotfiles-wsl-ssh' 'dotfiles WSL sshd' ([int]$cfg.sshPort) $allow
+  if ($cfg.llm.expose) { Sync-WslFirewallRule 'dotfiles-wsl-llm' 'dotfiles WSL LLM' ([int]$cfg.llm.port) $allow }
+}
+
+function Sync-Wsl {
+  $file = Join-Path $Bundle 'wsl.json'
+  if (-not (Test-Path -LiteralPath $file)) { return }
+  $cfg = ([IO.File]::ReadAllText($file)) | ConvertFrom-Json
+  try { Sync-WslGpu $cfg } catch { Say 'error' "Sync-WslGpu: $($_.Exception.Message)" }
+  try { Sync-WslInstall $cfg } catch { Say 'error' "Sync-WslInstall: $($_.Exception.Message)"; return }
+  if (-not $script:wslReady) { return }
+  foreach ($item in 'Sync-WslDistro', 'Sync-WslStartTask', 'Sync-WslFirewall') {
+    try { & $item $cfg } catch { Say 'error' "${item}: $($_.Exception.Message)" }
+  }
+}
+
+foreach ($step in 'Sync-Winget', 'Sync-Files', 'Sync-Tern', 'Sync-Skills', 'Sync-Plugins', 'Sync-Wsl') {
   try { & $step } catch { Say 'error' "${step}: $($_.Exception.Message)" }
 }
 $c = $script:counts
