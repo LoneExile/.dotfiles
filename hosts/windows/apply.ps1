@@ -659,19 +659,24 @@ function Sync-WslLlm($cfg, [string]$payload) {
 
 # Restarts lex's llama-swap user unit. NixOS's switch only re-executes each user manager: a changed user unit is not
 # restarted, and the key file is read at the unit's start. The environment is the one home/linux/start-user-unit.sh
-# sets. Skipped (ok) while lex's manager does not know the unit (no user manager yet, or llm disabled).
+# sets. lex lingers, so the manager starts with the distro; its bus is waited for up to 10 s, and an unreachable
+# manager is an error (a unit that failed before llm.env existed must not hide behind an ok line). Skipped (ok) only
+# when a reachable manager does not know the unit (llm disabled).
 function Restart-WslLlama($cfg, [string]$why) {
   $distro = $cfg.distro
   if (-not (Test-WslLex $distro)) { Say 'ok' 'wsl llama-swap: the user lex does not exist yet, nothing to restart'; return }
   $text = (@(
       'export XDG_RUNTIME_DIR=/run/user/$(id -u)',
+      'for _ in $(seq 1 20); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.5; done',
+      'if [ ! -S "$XDG_RUNTIME_DIR/bus" ]; then echo nobus; exit 0; fi',
       'if ! systemctl --user cat llama-swap.service </dev/null >/dev/null 2>&1; then echo absent; exit 0; fi',
       'systemctl --user reset-failed llama-swap.service </dev/null >/dev/null 2>&1 || true',
       'systemctl --user restart llama-swap.service </dev/null 2>&1 || exit 1',
       'echo restarted') -join "`n") + "`n"
   $r = Invoke-GuestScript $distro 'lex' $text
   if ($r.Code -ne 0) { Say 'error' "wsl llama-swap: restarting llama-swap.service failed ($why): $(Tail $r.Output)"; return }
-  if ($r.Output -ceq 'absent') { Say 'ok' "wsl llama-swap: lex's user manager does not know llama-swap.service (not running yet, or llm disabled), nothing to restart"; return }
+  if ($r.Output -ceq 'nobus') { Say 'error' "wsl llama-swap: lex's user manager is not reachable (no bus after 10 s), llama-swap.service was not restarted ($why): sync again"; return }
+  if ($r.Output -ceq 'absent') { Say 'ok' "wsl llama-swap: lex's user manager does not know llama-swap.service (llm disabled), nothing to restart"; return }
   Say 'changed' "wsl llama-swap: llama-swap.service restarted ($why)"
 }
 
