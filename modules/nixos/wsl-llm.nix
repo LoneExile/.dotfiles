@@ -8,8 +8,8 @@
 # The key never enters the Nix store, the unit's Environment= or any command line. The store config only
 # says `apiKeys: ["${env.LLAMA_SWAP_API_KEY}"]`, which llama-swap substitutes at load time; the unit reads
 # the value through EnvironmentFile= from `apiKeyFile`, a file outside the store with one line
-# `LLAMA_SWAP_API_KEY=<key>` (mode 600). ExecStartPre refuses to start on a missing, empty or
-# whitespace-only key, and on a missing librocdxg bridge (which would otherwise segfault in a loop).
+# `LLAMA_SWAP_API_KEY=<key>` (mode 600). ExecStartPre refuses to start on a missing key file, a mode
+# other than 600/400, anything but exactly one such line, a key under 32 characters, and on a missing librocdxg bridge (which would otherwise segfault in a loop).
 #
 # ROCm needs both HSA_ENABLE_DXG_DETECTION=1 and LD_LIBRARY_PATH=/run/opengl-driver/lib in the unit's own
 # environment: systemd user units do not read environment.sessionVariables.
@@ -45,9 +45,22 @@ inputs: {
         echo "llama-swap: API key file $2 is missing or unreadable" >&2
         exit 1
       fi
-      read -r line < "$2" || true
-      if [[ ! $line =~ ^${keyVar}=[^[:space:]]+$ ]]; then
-        echo "llama-swap: $2 must hold one line ${keyVar}=<key> with a non-empty key" >&2
+      mode=$(stat -c %a "$2")
+      if [ "$mode" != 600 ] && [ "$mode" != 400 ]; then
+        echo "llama-swap: $2 has mode $mode: it must be 600 or 400" >&2
+        exit 1
+      fi
+      re='^${keyVar}=[A-Za-z0-9._~+/=-]{32,}$'
+      count=0
+      line=
+      while IFS= read -r l || [ -n "$l" ]; do
+        if [[ $l =~ [^[:space:]] ]]; then
+          count=$((count + 1))
+          line=$l
+        fi
+      done < "$2"
+      if [ "$count" -ne 1 ] || [[ ! $line =~ $re ]]; then
+        echo "llama-swap: $2 must hold exactly one non-blank line ${keyVar}=<key> with a key of 32 or more characters" >&2
         exit 1
       fi
     fi
@@ -75,7 +88,7 @@ in {
     apiKeyFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Absolute path outside the Nix store of an env file with one line LLAMA_SWAP_API_KEY=<key>.";
+      description = "Absolute path outside the Nix store of an env file (mode 600) with one line LLAMA_SWAP_API_KEY=<key>. Ignored unless expose is true: on loopback the service is unauthenticated.";
     };
     models = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule {
