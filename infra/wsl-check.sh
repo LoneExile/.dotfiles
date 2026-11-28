@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Guards the WSL guest (rex-wsl, the agent role on NixOS-WSL): the login user stays outside wheel,
+# Guards the WSL guest (rex-wsl, the agent role on NixOS-WSL): the login user stays outside wheel (and sudo asks wheel for a password),
 # the distro does not reach into Windows (no interop, no Windows PATH, no automount), sshd listens on
 # TCP 2222 by key only, the firewall opens TCP 2222 and no UDP port, and the Tern, jumphost and Blender pieces and
 # zram stay off. One `nix eval` of the configuration, then plain assertions. No WSL, no network beyond
@@ -12,6 +12,11 @@ facts=$(nix eval --json "$repo#nixosConfigurations" --apply '
     summary = cfg: {
       user = cfg.dotfiles.agent.user;
       wheel = builtins.filter (n: builtins.elem "wheel" cfg.users.users.${n}.extraGroups) (builtins.attrNames cfg.users.users);
+      wheelMembers = cfg.users.groups.wheel.members or [];
+      primaryGroup = cfg.users.users.${cfg.dotfiles.agent.user}.group;
+      userExtraGroups = cfg.users.users.${cfg.dotfiles.agent.user}.extraGroups;
+      wheelNeedsPassword = cfg.security.sudo.wheelNeedsPassword;
+      sudoRuleUsers = builtins.concatMap (r: r.users or []) cfg.security.sudo.extraRules;
       wslConf = cfg.wsl.wslConf;
       sshPorts = cfg.services.openssh.ports;
       rootLogin = cfg.services.openssh.settings.PermitRootLogin;
@@ -80,6 +85,7 @@ check() { # check LABEL JQ-EXPRESSION [JQ-ARGS...]
   fi
 }
 check "rex-wsl: the login user is lex and no user is in wheel" '.rex | .user == "lex" and .wheel == []'
+check "rex-wsl: nobody is root through wheel: wheel has no member, lex's primary group and extra groups are not wheel, sudo asks wheel for a password, and no sudo rule names lex" '.rex | .wheelMembers == [] and .primaryGroup != "wheel" and (.userExtraGroups | index("wheel") | not) and .wheelNeedsPassword == true and (.sudoRuleUsers | index("lex") | not)'
 check "rex-wsl: no interop, no Windows PATH, no automount" '.rex.wslConf | .interop.enabled == false and .interop.appendWindowsPath == false and .automount.enabled == false'
 check "rex-wsl: sshd on TCP 2222 only, root login off, no password or keyboard-interactive login" '.rex | .sshPorts == [2222] and .rootLogin == "no" and .passwordAuth == false and .kbdAuth == false'
 check "rex-wsl: firewall TCP is the sshd port, plus the LLM port exactly when the config exposes it, and no UDP port" '.rex | (.tcp | sort) == (.sshPorts + (if .llmExpose then [.llmPort] else [] end) | sort) and .sshPorts == [2222] and .udp == []'

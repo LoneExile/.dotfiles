@@ -38,6 +38,10 @@ in {
     # NixOS-WSL puts the default user in wheel: the agent role has no sudo.
     users.users.${config.dotfiles.agent.user}.extraGroups = lib.mkForce [];
 
+    # NixOS-WSL sets this to mkDefault false, which makes any wheel member root without a password.
+    # Nobody is in wheel here; the password stays required as on the VMs, in case one ever is.
+    security.sudo.wheelNeedsPassword = true;
+
     services.openssh = {
       enable = true;
       ports = [sshPort];
