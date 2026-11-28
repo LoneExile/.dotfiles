@@ -15,7 +15,7 @@
   "sshPort": 2222,
   "llm": {
     "port": 8090,
-    "expose": false
+    "expose": true
   },
   "wslconfig": {
     "memory": null,
