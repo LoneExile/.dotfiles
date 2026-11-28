@@ -232,6 +232,7 @@
               inputs.nixos-wsl.nixosModules.wsl
               self.nixosModules.agent-dev
               self.nixosModules.wsl-rocm
+              self.nixosModules.wsl-llm
               {dotfiles.agent.enable = true;}
               ./hosts/nixos/wsl-guest
               (./hosts/windows + "/${name}/wsl.nix")
@@ -243,6 +244,7 @@
     # Pickable on its own: import it, then set dotfiles.agent.enable (and the piece options).
     nixosModules.agent-dev = import ./modules/nixos/agent-dev.nix inputs;
     nixosModules.wsl-rocm = import ./modules/nixos/wsl-rocm.nix inputs;
+    nixosModules.wsl-llm = import ./modules/nixos/wsl-llm.nix inputs;
 
     # Development shells for contributors
     devShells = forAllSystems (
