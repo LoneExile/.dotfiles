@@ -339,7 +339,12 @@ function Get-WslDistros {
 
 function Sync-WslDistro($cfg) {
   $distro = $cfg.distro
-  if (@(Get-WslDistros) -contains $distro) { Say 'kept' "wsl distro ${distro}: exists, left as it is (never imported over or started here)"; return }
+  if (@(Get-WslDistros) -contains $distro) {
+    $recorded = Read-Stamp (Join-Path $state "wsl-$distro.guid")
+    $current = Get-WslGuid $distro
+    if ($recorded -and $current -and $current -ceq $recorded) { Say 'ok' "wsl distro ${distro}: imported by this sync (its GUID is the recorded one)"; return }
+    Say 'kept' "wsl distro ${distro}: exists, left as it is (never imported over or started here)"; return
+  }
   if ($Check) { Say 'drift' "wsl distro ${distro}: is not imported"; return }
   $where = $cfg.installPath
   $drive = if ($where) { ([string]$where).Substring(0, 1) } else { $env:SystemDrive.Substring(0, 1) }
@@ -356,17 +361,24 @@ function Sync-WslDistro($cfg) {
   Say 'changed' "wsl distro ${distro}: imported from the pinned image $($cfg.image.version) (not started; GUID recorded)"
 }
 
+# The SID of an account name, or '' when it does not resolve. A scheduled task reads its principal back as a bare
+# name ('castle') while WindowsIdentity says 'rex\castle' (measured on rex), so accounts are compared by SID.
+function Get-AccountSid([string]$name) {
+  try { return (New-Object Security.Principal.NTAccount($name)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { return '' }
+}
+
 function Sync-WslStartTask($cfg) {
   $taskName = 'dotfiles-wsl-start'
   $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   $argument = "-d $($cfg.distro) -u root -e /bin/sh -c true"
   $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
   if ($task) {
     $a = @($task.Actions)[0]
     $t = @($task.Triggers)[0]
     $same = $a -and $a.Execute -ieq 'wsl.exe' -and $a.Arguments -ceq $argument -and
-      $t -and $t.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $t.UserId -ieq $user -and
-      $task.Principal.UserId -ieq $user -and $task.Principal.LogonType -eq 'Interactive'
+      $t -and $t.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and (Get-AccountSid $t.UserId) -ceq $sid -and
+      (Get-AccountSid $task.Principal.UserId) -ceq $sid -and $task.Principal.LogonType -eq 'Interactive'
     if ($same) { Say 'ok' "wsl start task: $taskName runs at logon of $user"; return }
   }
   if ($Check) { Say 'drift' "wsl start task: $taskName is $(if ($task) { 'different' } else { 'missing' })"; return }
