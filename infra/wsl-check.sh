@@ -26,8 +26,20 @@ facts=$(nix eval --json "$repo#nixosConfigurations" --apply '
       hostName = cfg.networking.hostName;
       drv = cfg.system.build.toplevel.drvPath;
     };
+    rocm = cfg: {
+      useWindowsDriver = cfg.wsl.useWindowsDriver;
+      hsa = cfg.environment.sessionVariables.HSA_ENABLE_DXG_DETECTION or null;
+      ldPath = cfg.environment.sessionVariables.LD_LIBRARY_PATH or null;
+      sysPkgs = map (p: p.pname or p.name) cfg.environment.systemPackages;
+      gfxPkgs = map (p: p.pname or p.name) cfg.hardware.graphics.extraPackages;
+      rocminfo = let l = builtins.filter (p: (p.pname or "") == "rocminfo") cfg.environment.systemPackages; in if l == [] then null else (builtins.head l).version;
+    };
+    rex = c."rex-wsl";
+    mk = v: (rex.extendModules {modules = [{dotfiles.wsl.rocm.enable = rex.pkgs.lib.mkForce v;}];}).config;
   in {
-    rex = summary c."rex-wsl".config;
+    rex = summary rex.config;
+    rocmOn = rocm (mk true);
+    rocmOff = rocm (mk false);
   }
 ') || {
   echo "wsl-check: nix eval failed" >&2
@@ -50,4 +62,7 @@ check "rex-wsl: firewall TCP 2222 only and no UDP port" '.rex | .tcp == [2222] a
 check "rex-wsl: Tern, jumphost, Blender and zram off" '.rex | [.tern, .jumphost, .blender, .zram] | any | not'
 check "rex-wsl: the host name is rex-wsl" '.rex.hostName == "rex-wsl"'
 check "rex-wsl: the toplevel evaluates" '.rex.drv | test("^/nix/store/[a-z0-9]{32}-nixos-system-rex-wsl-.*\\.drv$")'
+check "rex-wsl: ROCm off: no librocdxg, no HSA flag, no Windows driver" '.rocmOff | .hsa == null and .useWindowsDriver == false and ((.sysPkgs + .gfxPkgs) | index("librocdxg") | not)'
+check "rex-wsl: ROCm on: HSA flag 1, LD_LIBRARY_PATH to the driver dir, Windows driver, librocdxg in system and graphics packages" '.rocmOn | .hsa == "1" and .ldPath == "/run/opengl-driver/lib" and .useWindowsDriver == true and (.sysPkgs | index("librocdxg")) != null and (.gfxPkgs | index("librocdxg")) != null'
+check "rex-wsl: ROCm on: rocminfo is 7.2 or newer, not 6.4.3" '.rocmOn.rocminfo | (. != null) and (. != "6.4.3") and (split(".") | (.[0]|tonumber) * 100 + (.[1]|tonumber) >= 702)'
 exit "$fail"
