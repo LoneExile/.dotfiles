@@ -19,12 +19,16 @@
 #            (>= 2.4.4: VirtualMachinePlatform and the pinned MSI, hash checked here; a reboot is never done: it
 #            is reported and the step stops); the pinned distro image imported when no distro of that name
 #            exists (a distro that exists is kept, never imported over or started; the import records the
-#            distro's Lxss GUID in %LOCALAPPDATA%\dotfiles\wsl-<distro>.guid); the per-user at-logon task
-#            dotfiles-wsl-start; the Hyper-V firewall rules dotfiles-wsl-* for the allowed subnets (none when
-#            "allow" is empty: an error line); then, only into a distro whose GUID is the recorded one,
-#            wsl-payload/ (root's authorized_keys, the source of the committed tree and, when its commit
-#            differs from /var/lib/dotfiles/src.rev, the nixos-rebuild of it; hindsight.env, llm.env and the
-#            skills for lex). ~/.wslconfig comes through files.tsv. Nothing is removed (but the hindsight.env
+#            distro's Lxss GUID in %LOCALAPPDATA%\dotfiles\wsl-<distro>.guid). The distro is "owned" when this
+#            run imported it or its GUID is the recorded one (under -Check also when it is absent, so that a
+#            fresh host reports the missing task and rules as drift). Only for an owned distro: the per-user
+#            at-logon task dotfiles-wsl-start; the Hyper-V firewall rules dotfiles-wsl-* for the allowed
+#            subnets (none when "allow" is empty: an error line); wsl-payload/ (root's authorized_keys, the
+#            source of the committed tree and, when its commit differs from /var/lib/dotfiles/src.rev, the
+#            nixos-rebuild of it; hindsight.env, llm.env and the skills for lex); and, after an activation or
+#            a changed llm.env, the restart of lex's llama-swap user unit. For any other distro the task, the
+#            rules and the payloads each print one kept line and change nothing (an existing task or rule is
+#            never removed). ~/.wslconfig comes through files.tsv. Nothing is removed (but the hindsight.env
 #            this sync wrote, once the host has no Hindsight entry). Terminating the distro is the one
 #            stop it does (after the first activation).
 # -Check changes nothing and prints drift for what the sync would change.
@@ -37,6 +41,8 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
 $script:wslReady = $false
+# 'owned' | 'absent' | 'foreign': set by Sync-WslDistro, read by the task, firewall and activation steps.
+$script:wslOwner = 'foreign'
 $script:counts = @{ ok = 0; changed = 0; kept = 0; drift = 0; error = 0 }
 $state = Join-Path $env:LOCALAPPDATA 'dotfiles'
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -291,6 +297,7 @@ function Get-Pinned([string]$url, [string]$sha, [string]$label) {
 }
 
 function Sync-WslGpu($cfg) {
+  if (-not $cfg.PSObject.Properties['gpu'] -or -not $cfg.gpu) { Say 'ok' 'wsl gpu: no gpu in wsl.json, not checked'; return }
   $name = $cfg.gpu.name
   $min = [version]$cfg.gpu.minDriverVersion
   $adapter = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -eq $name }) | Select-Object -First 1
@@ -337,15 +344,18 @@ function Get-WslDistros {
   return $names
 }
 
+# Decides who owns the distro ($script:wslOwner, see Test-WslManaged): the single source of truth of the start task, the
+# firewall rules and the activation.
 function Sync-WslDistro($cfg) {
   $distro = $cfg.distro
+  $script:wslOwner = 'foreign'
   if (@(Get-WslDistros) -contains $distro) {
     $recorded = Read-Stamp (Join-Path $state "wsl-$distro.guid")
     $current = Get-WslGuid $distro
-    if ($recorded -and $current -and $current -ceq $recorded) { Say 'ok' "wsl distro ${distro}: imported by this sync (its GUID is the recorded one)"; return }
+    if ($recorded -and $current -and $current -ceq $recorded) { $script:wslOwner = 'owned'; Say 'ok' "wsl distro ${distro}: imported by this sync (its GUID is the recorded one)"; return }
     Say 'kept' "wsl distro ${distro}: exists, left as it is (never imported over or started here)"; return
   }
-  if ($Check) { Say 'drift' "wsl distro ${distro}: is not imported"; return }
+  if ($Check) { $script:wslOwner = 'absent'; Say 'drift' "wsl distro ${distro}: is not imported"; return }
   $where = $cfg.installPath
   $drive = if ($where) { ([string]$where).Substring(0, 1) } else { $env:SystemDrive.Substring(0, 1) }
   $free = [math]::Floor((Get-PSDrive -Name $drive).Free / 1GB)
@@ -358,17 +368,26 @@ function Sync-WslDistro($cfg) {
   $guid = Get-WslGuid $distro
   if (-not $guid) { Say 'error' "wsl distro ${distro}: imported, but the registry holds no Lxss entry of that name"; return }
   Write-Stamp (Join-Path $state "wsl-$distro.guid") $guid
+  $script:wslOwner = 'owned'
   Say 'changed' "wsl distro ${distro}: imported from the pinned image $($cfg.image.version) (not started; GUID recorded)"
 }
 
 # The SID of an account name, or '' when it does not resolve. A scheduled task reads its principal back as a bare
-# name ('castle') while WindowsIdentity says 'rex\castle' (measured on rex), so accounts are compared by SID.
+# name ('<user>') while WindowsIdentity says '<host>\<user>' (measured on a host), so accounts are compared by SID.
 function Get-AccountSid([string]$name) {
   try { return (New-Object Security.Principal.NTAccount($name)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { return '' }
 }
 
+# True when the sync may manage what belongs to the distro (the logon task, the firewall rules): it imported the distro in
+# this run, or its GUID is the recorded one; under -Check also when the distro is absent, so a fresh host reports the
+# missing task and rules as drift. A distro made by hand (or removed and made again) is never managed.
+function Test-WslManaged {
+  return ($script:wslOwner -ceq 'owned' -or ($Check -and $script:wslOwner -ceq 'absent'))
+}
+
 function Sync-WslStartTask($cfg) {
   $taskName = 'dotfiles-wsl-start'
+  if (-not (Test-WslManaged)) { Say 'kept' "wsl start task: $($cfg.distro) is not a distro this sync imported: $taskName is left as it is"; return }
   $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
   $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   $argument = "-d $($cfg.distro) -u root -e /bin/sh -c true"
@@ -422,6 +441,7 @@ function Sync-WslFirewallRule([string]$ruleName, [string]$display, [int]$port, [
 }
 
 function Sync-WslFirewall($cfg) {
+  if (-not (Test-WslManaged)) { Say 'kept' "wsl firewall: $($cfg.distro) is not a distro this sync imported: the rules dotfiles-wsl-* are left as they are"; return }
   $allow = @($cfg.allow | Where-Object { $_ })
   if ($allow.Count -eq 0) {
     Say 'error' 'wsl firewall: no allowed subnet (set WSL_ALLOW_SUBNETS in ~/.config/dotfiles/win-sync-NAME.env on the Mac): no rule is opened'
@@ -603,6 +623,7 @@ function Sync-WslSource($cfg, [string]$payload) {
   }
   $r = Invoke-GuestIn $distro 'root' 'dd of=/var/lib/dotfiles/src.rev status=none' $revFile
   if ($r.Code -ne 0) { Say 'error' "wsl source: writing src.rev failed: $(Tail $r.Output)"; return }
+  $script:wslSourceActivated = $true
   Say 'changed' "wsl source: $($rev.Substring(0, 12)) activated (nixos-rebuild $verb of $flake)"
 }
 
@@ -633,6 +654,25 @@ function Sync-WslLlm($cfg, [string]$payload) {
   if (-not (Test-Path -LiteralPath $src)) { Say 'ok' 'wsl llm.env: llm.expose is false, none shipped'; return }
   if (-not (Test-WslLex $cfg.distro)) { Say 'kept' 'wsl llm.env: the user lex does not exist yet'; return }
   Sync-WslFile $cfg 'lex' 'llm.env' $src '/home/lex/.config/dotfiles/llm.env'
+  $script:wslLlmChanged = $script:wslFileChanged
+}
+
+# Restarts lex's llama-swap user unit. NixOS's switch only re-executes each user manager: a changed user unit is not
+# restarted, and the key file is read at the unit's start. The environment is the one home/linux/start-user-unit.sh
+# sets. Skipped (ok) while lex's manager does not know the unit (no user manager yet, or llm disabled).
+function Restart-WslLlama($cfg, [string]$why) {
+  $distro = $cfg.distro
+  if (-not (Test-WslLex $distro)) { Say 'ok' 'wsl llama-swap: the user lex does not exist yet, nothing to restart'; return }
+  $text = (@(
+      'export XDG_RUNTIME_DIR=/run/user/$(id -u)',
+      'if ! systemctl --user cat llama-swap.service </dev/null >/dev/null 2>&1; then echo absent; exit 0; fi',
+      'systemctl --user reset-failed llama-swap.service </dev/null >/dev/null 2>&1 || true',
+      'systemctl --user restart llama-swap.service </dev/null 2>&1 || exit 1',
+      'echo restarted') -join "`n") + "`n"
+  $r = Invoke-GuestScript $distro 'lex' $text
+  if ($r.Code -ne 0) { Say 'error' "wsl llama-swap: restarting llama-swap.service failed ($why): $(Tail $r.Output)"; return }
+  if ($r.Output -ceq 'absent') { Say 'ok' "wsl llama-swap: lex's user manager does not know llama-swap.service (not running yet, or llm disabled), nothing to restart"; return }
+  Say 'changed' "wsl llama-swap: llama-swap.service restarted ($why)"
 }
 
 # The skills of skills.txt, from skills.tar: each skill directory replaced whole; nothing else in
@@ -662,18 +702,18 @@ function Sync-WslSkills($cfg, [string]$payload) {
   Say 'changed' "wsl skills: $($names.Count) mirrored into ~/.omp/agent/skills"
 }
 
-# Runs only on a distro this sync imported itself: Sync-WslDistro records the Lxss GUID it got, and the GUID of
-# the distro of that name must still be that one (a distro made by hand, or removed and made again, is left alone).
-# Payload order: root's key and the source (with the activation) first, then what belongs to lex, who exists only
+# Runs only on an owned distro (Sync-WslDistro: imported in this run, or the Lxss GUID is the recorded one; a distro made
+# by hand, or removed and made again, is left alone). After the payloads, llama-swap is restarted when this run
+# activated the source or changed llm.env. Payload order: root's key and the source (with the activation) first, then what belongs to lex, who exists only
 # after the first activation.
 function Sync-WslActivate($cfg) {
   $distro = $cfg.distro
-  $recorded = Read-Stamp (Join-Path $state "wsl-$distro.guid")
-  $current = Get-WslGuid $distro
-  if (-not $recorded -or -not $current -or $current -cne $recorded) {
+  if ($script:wslOwner -cne 'owned') {
     Say 'kept' "wsl activate: $distro is not a distro this sync imported (no matching record of its GUID): nothing is installed into it"
     return
   }
+  $script:wslSourceActivated = $false
+  $script:wslLlmChanged = $false
   $payload = Join-Path $Bundle 'wsl-payload'
   if (-not (Test-Path -LiteralPath $payload)) { Say 'error' 'wsl activate: the bundle has no wsl-payload'; return }
   if ($Check -and -not (Test-WslRunning $distro)) {
@@ -683,6 +723,12 @@ function Sync-WslActivate($cfg) {
   foreach ($item in 'Sync-WslKeys', 'Sync-WslSource', 'Sync-WslHindsight', 'Sync-WslLlm', 'Sync-WslSkills') {
     try { & $item $cfg $payload } catch { Say 'error' "${item}: $($_.Exception.Message)" }
   }
+  if ($Check) { return }
+  $why = @()
+  if ($script:wslSourceActivated) { $why += 'source activated' }
+  if ($script:wslLlmChanged) { $why += 'llm.env changed' }
+  if ($why.Count -eq 0) { return }
+  try { Restart-WslLlama $cfg ($why -join ', ') } catch { Say 'error' "Restart-WslLlama: $($_.Exception.Message)" }
 }
 function Sync-Wsl {
   $file = Join-Path $Bundle 'wsl.json'
