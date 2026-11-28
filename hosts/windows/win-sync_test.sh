@@ -22,6 +22,7 @@ write_stub() {
 #!/usr/bin/env bash
 S=${STUB_STATE:?}
 name=$(basename "$0")
+printf '%s %s\n' "$name" "$*" >>"$S/argv"
 case $name in
   secretspec)
     f=$S/vault/$2
@@ -83,6 +84,7 @@ world() {
   echo ok >"$S/probe"
   echo 0 >"$S/remote-rc"
   : >"$S/calls"
+  : >"$S/argv"
   cat >"$S/ssh-settings.json" <<'JSON'
 {
   "*": {"data": {"header": "Host *", "User": "root", "AddKeysToAgent": "yes", "UseKeychain": "yes", "StrictHostKeyChecking": "no"}},
@@ -375,9 +377,25 @@ test_no_payload_file_or_secret_reaches_stdout_and_secret_files_are_mode_600() {
   k=$(jq -r .rex "$S/vault/WSL_LLM_KEYS")
   assert_eq "the key is not printed" "0" "$(grep -cF "$k" "$T/out" "$T/err" | awk -F: '{s+=$2} END{print s+0}')"
   assert_eq "the Hindsight token is not printed" "0" "$(grep -cF "$HS_TOKEN" "$T/out" "$T/err" | awk -F: '{s+=$2} END{print s+0}')"
+  assert_eq "no secret on any command line a stub saw (ssh, scp, secretspec, python3, nix, tern)" "0" "$(cat "$S/argv" "$S/calls" "$S/remote-cmd" | grep -cF -e "$k" -e "$HS_TOKEN" || true)"
+  assert_has "the argv log is not empty (the check can fail)" "$S/argv" "scp "
   assert_eq "no payload file name on stdout" "" "$(grep -E 'llm\.env|hindsight\.env|authorized_keys|skills\.tar|src\.tar' "$T/out" || true)"
   assert_eq "llm.env is mode 600" "600" "$(stat -f %Lp "$(payload)/llm.env")"
   assert_eq "hindsight.env is mode 600" "600" "$(stat -f %Lp "$(payload)/hindsight.env")"
+}
+
+test_the_hindsight_mark_of_win_sync_is_the_mark_apply_ps1_removes_by() {
+  world
+  frepo false
+  sync
+  assert_rc "sync" "$rc" 0
+  local ps sh written
+  ps=$(sed -n "s/^\$wslPayloadMark = '\(.*\)'\$/\1/p" "$ROOT/hosts/windows/apply.ps1")
+  sh=$(sed -n "s/.*'\(# win-sync: written[^']*\)'.*/\1/p" "$ROOT/hosts/windows/win-sync.sh")
+  written=$(head -n 1 "$(payload)/hindsight.env")
+  assert_eq "apply.ps1 holds one mark" "1" "$(printf '%s\n' "$ps" | grep -c '^# win-sync: ')"
+  assert_eq "win-sync.sh's text is apply.ps1's" "$ps" "$sh"
+  assert_eq "the first line of the file written is apply.ps1's mark" "$ps" "$written"
 }
 
 test_the_llm_key_is_made_once_and_kept() {

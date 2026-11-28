@@ -442,19 +442,23 @@ function Get-WslGuid([string]$distro) {
 # A command in the distro as USER. TOKENS are plain words (no spaces, quotes or shell characters): wsl.exe hands
 # them to the guest's shell.
 function Invoke-Guest([string]$distro, [string]$user, [string[]]$tokens) {
-  return Run-Wsl (@('-d', $distro, '-u', $user, '--') + $tokens)
+  $empty = [IO.Path]::GetTempFileName()
+  try { return Invoke-GuestIn $distro $user ($tokens -join ' ') $empty } finally { Remove-Item -Force -LiteralPath $empty -ErrorAction SilentlyContinue }
 }
 
 # The same with a file as the command's stdin. PowerShell 5.1 pipes text, not bytes, so the redirection is made by
-# Start-Process (and the output comes back through two temporary files).
+# Start-Process. stdout and stderr come back through two temporary files: Output is the stdout alone while the
+# command succeeds (a wsl.exe warning on stderr must not change a value read from the guest), and stdout and stderr
+# together when it fails, for the error line.
 function Invoke-GuestIn([string]$distro, [string]$user, [string]$argline, [string]$stdin) {
   $env:WSL_UTF8 = '1'
   $out = [IO.Path]::GetTempFileName()
   $err = [IO.Path]::GetTempFileName()
   try {
     $p = Start-Process -FilePath 'wsl.exe' -ArgumentList "-d $distro -u $user -- $argline" -RedirectStandardInput $stdin -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -Wait -PassThru
-    $text = ([IO.File]::ReadAllText($out) + [IO.File]::ReadAllText($err)).Trim()
-    return @{ Code = $p.ExitCode; Output = $text }
+    $stdout = ([IO.File]::ReadAllText($out)).Trim()
+    if ($p.ExitCode -eq 0) { return @{ Code = 0; Output = $stdout } }
+    return @{ Code = $p.ExitCode; Output = ($stdout + "`n" + ([IO.File]::ReadAllText($err))).Trim() }
   } finally {
     Remove-Item -Force -LiteralPath $out, $err -ErrorAction SilentlyContinue
   }
@@ -539,9 +543,19 @@ function Sync-WslSource($cfg, [string]$payload) {
   if ($rev -notmatch '^[0-9a-f]{40,64}$') { throw 'src.rev in the bundle is not a commit id' }
   $flake = [string]$cfg.flake
   if ($flake -notmatch '^[a-z0-9][a-z0-9-]*$') { throw 'wsl.json has no usable flake name' }
-  $have = Read-GuestFile $distro 'root' '/var/lib/dotfiles/src.rev'
-  if ($have -ceq $rev) { Say 'ok' "wsl source: /var/lib/dotfiles/src.rev is $($rev.Substring(0, 12))"; return }
-  $first = ($null -eq $have)
+  # First or not is decided by an explicit test in the guest: a failed read of src.rev must never look like a first
+  # activation (that one runs nixos-rebuild boot and stops the distro).
+  $ex = Invoke-GuestScript $distro 'root' "if test -e /var/lib/dotfiles/src.rev; then echo present; else echo absent; fi`n"
+  if ($ex.Code -ne 0 -or ($ex.Output -cne 'present' -and $ex.Output -cne 'absent')) {
+    Say 'error' "wsl source: cannot tell whether /var/lib/dotfiles/src.rev exists: $(Tail $ex.Output)"
+    return
+  }
+  $first = ($ex.Output -ceq 'absent')
+  if (-not $first) {
+    $have = Read-GuestFile $distro 'root' '/var/lib/dotfiles/src.rev'
+    if ($null -eq $have) { Say 'error' 'wsl source: /var/lib/dotfiles/src.rev exists but cannot be read'; return }
+    if ($have -ceq $rev) { Say 'ok' "wsl source: /var/lib/dotfiles/src.rev is $($rev.Substring(0, 12))"; return }
+  }
   $verb = if ($first) { 'boot' } else { 'switch' }
   if ($Check) { Say 'drift' "wsl source: $($rev.Substring(0, 12)) is not activated (nixos-rebuild $verb would run)"; return }
 
@@ -562,7 +576,7 @@ function Sync-WslSource($cfg, [string]$payload) {
 
   $script = "set -e`n"
   if ($first) { $script += "export NIX_CONFIG='experimental-features = nix-command flakes'`n" }
-  $script += "nixos-rebuild $verb --flake path:/var/lib/dotfiles/src#$flake 2>&1`n"
+  $script += "nixos-rebuild $verb --flake path:/var/lib/dotfiles/src#$flake </dev/null 2>&1`n"
   $r = Invoke-GuestScript $distro 'root' $script
   if ($r.Code -ne 0) { Say 'error' "wsl source: nixos-rebuild $verb failed (exit $($r.Code)): $(Tail $r.Output)"; return }
   if ($first) {
@@ -628,9 +642,9 @@ function Sync-WslSkills($cfg, [string]$payload) {
   }
   $r = Invoke-GuestIn $distro 'lex' "tar -xf - --no-same-owner -C $stage" $tar
   if ($r.Code -ne 0) { Say 'error' "wsl skills: unpacking skills.tar failed: $(Tail $r.Output)"; return }
-  $script = "set -e`ncd $stage`nmkdir -p /home/lex/.omp/agent/skills /home/lex/.local/state/dotfiles`n"
-  foreach ($n in $names) { $script += "rm -rf /home/lex/.omp/agent/skills/$n`nmv $n /home/lex/.omp/agent/skills/$n`n" }
-  $script += "cd /`nrm -rf $stage`nprintf '%s\n' $want > $stamp`n"
+  $script = "set -e`ncd $stage </dev/null`nmkdir -p /home/lex/.omp/agent/skills /home/lex/.local/state/dotfiles </dev/null`n"
+  foreach ($n in $names) { $script += "rm -rf /home/lex/.omp/agent/skills/$n </dev/null`nmv $n /home/lex/.omp/agent/skills/$n </dev/null`n" }
+  $script += "cd /`nrm -rf $stage </dev/null`nprintf '%s\n' $want > $stamp`n"
   $r = Invoke-GuestScript $distro 'lex' $script
   if ($r.Code -ne 0) { Say 'error' "wsl skills: placing them failed: $(Tail $r.Output)"; return }
   Say 'changed' "wsl skills: $($names.Count) mirrored into ~/.omp/agent/skills"
