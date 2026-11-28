@@ -242,9 +242,11 @@
       wslHosts;
 
     # Pickable on its own: import it, then set dotfiles.agent.enable (and the piece options).
-    nixosModules.agent-dev = import ./modules/nixos/agent-dev.nix inputs;
-    nixosModules.wsl-rocm = import ./modules/nixos/wsl-rocm.nix inputs;
-    nixosModules.wsl-llm = import ./modules/nixos/wsl-llm.nix inputs;
+    nixosModules = {
+      agent-dev = import ./modules/nixos/agent-dev.nix inputs;
+      wsl-rocm = import ./modules/nixos/wsl-rocm.nix inputs;
+      wsl-llm = import ./modules/nixos/wsl-llm.nix inputs;
+    };
 
     # Development shells for contributors
     devShells = forAllSystems (
