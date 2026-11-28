@@ -29,11 +29,14 @@ case $name in
     case $1 in
       get)
         if [ -f "$f" ]; then cat "$f"
-        elif [ "$2" = WIN_SSH_KEYS ]; then printf '{}'
+        elif [ "$2" = WIN_SSH_KEYS ] || [ "$2" = WSL_LLM_KEYS ] || [ "$2" = VM_HINDSIGHT ]; then printf '{}'
         else echo "secret $2 not found" >&2; exit 1; fi ;;
       set) cat >"$f" ;;
     esac ;;
   nix) cat "$S/ssh-settings.json" ;;
+  python3)
+    if [[ ${1:-} == */vm-hindsight-health.py ]]; then cat >/dev/null; exit 0; fi
+    exec "${REAL_PY:?}" "$@" ;;
   tern) printf '{"endpoint_id":"%s","fingerprint":"SHA256:mac"}\n' "$(cat "$S/eid")" ;;
   ssh)
     while [[ ${1:-} == -o ]]; do shift 2; done
@@ -69,8 +72,13 @@ world() {
   S=$T/st
   mkdir -p "$S/vault" "$T/tern" "$T/skills/alpha" "$T/skills/beta" "$T/skills/notes"
   write_stub
-  for c in ssh scp secretspec nix tern; do ln -sf "$T/stub" "$T_SHIM/$c"; done
+  for c in ssh scp secretspec nix tern python3; do ln -sf "$T/stub" "$T_SHIM/$c"; done
+  REAL_PY=$(command -v python3)
+  export REAL_PY
+  unset SYNC_ROOT
   echo "$EID" >"$S/eid"
+  mkdir -p "$T_HOME/.ssh"
+  ssh-keygen -q -t ed25519 -N '' -C mac@fixture -f "$T_HOME/.ssh/id_ed25519" </dev/null >/dev/null
   printf 'A_KEY=one\nB_KEY=two\n' >"$S/vault/OMP_ENV"
   echo ok >"$S/probe"
   echo 0 >"$S/remote-rc"
@@ -103,7 +111,7 @@ JSON
 # sync [ARG...]: run win-sync for rex; rc in $rc, the bundle unpacked into $T/b (when one was sent).
 sync() {
   rm -rf "$T/b" "$S/sent.tgz"
-  bash "$ROOT/hosts/windows/win-sync.sh" rex user@192.0.2.10 "$@" >"$T/out" 2>"$T/err"
+  bash "${SYNC_ROOT:-$ROOT}/hosts/windows/win-sync.sh" rex user@192.0.2.10 "$@" >"$T/out" 2>"$T/err"
   rc=$?
   if [ -f "$S/sent.tgz" ]; then mkdir -p "$T/b" && tar -xzf "$S/sent.tgz" -C "$T/b"; fi
 }
@@ -248,7 +256,8 @@ test_the_bundle_holds_wsl_json_with_the_image_hash_and_allow() {
   assert_rc "sync" "$rc" 0
   assert_eq "the image sha256 is the host file's" "$(jq -r .image.sha256 "$ROOT/hosts/windows/rex/wsl.json")" "$(jq -r .image.sha256 "$T/b/wsl.json")"
   assert_eq "allow is the env file's list, spaces trimmed" '["10.0.10.122","10.0.10.0/24"]' "$(jq -c .allow "$T/b/wsl.json")"
-  assert_eq "the rest of the host file is kept" "$(jq -c 'del(.allow)' "$T/b/wsl.json")" "$(jq -c . "$ROOT/hosts/windows/rex/wsl.json")"
+  assert_eq "the rest of the host file is kept" "$(jq -c 'del(.allow, .flake)' "$T/b/wsl.json")" "$(jq -c . "$ROOT/hosts/windows/rex/wsl.json")"
+  assert_eq "the flake is NAME-wsl" "rex-wsl" "$(jq -r .flake "$T/b/wsl.json")"
   assert_eq ".wslconfig is delivered through files.tsv" "file	wsl/wslconfig	~/.wslconfig" "$(grep wslconfig "$T/b/files.tsv")"
   assert_eq ".wslconfig content" "$(printf '[wsl2]\nnetworkingMode=mirrored\n\n[general]\ninstanceIdleTimeout=-1\n')" "$(cat "$T/b/wsl/wslconfig")"
 }
@@ -301,6 +310,122 @@ test_wslconfig_adds_memory_swap_and_processors_only_when_set() {
   assert_rc "render, no allowed subnet" "$rc" 3
   assert_eq "the file" "$(printf '[wsl2]\nnetworkingMode=mirrored\nmemory=16GB\nprocessors=8\n\n[general]\ninstanceIdleTimeout=-1\n')" "$(cat "$T/stage/wsl/wslconfig")"
   assert_eq "allow defaults to empty" '[]' "$(jq -c .allow "$T/stage/wsl.json")"
+}
+
+# frepo: a git repo of its own (SYNC_ROOT) with the files win-sync reads, rex's wsl.json with llm.expose $1, committed.
+frepo() {
+  FR=$T/frepo
+  rm -rf "$FR"
+  mkdir -p "$FR/infra" "$FR/home"
+  cp -R "$ROOT/hosts" "$FR/hosts"
+  cp -R "$ROOT/home/omp" "$ROOT/home/tern" "$FR/home/"
+  cp "$ROOT/secretspec.toml" "$FR/"
+  for f in vm-sync-lib.sh vault-map.sh vm-hindsight-entry.sh vm-hindsight-health.py secretspec.toml; do cp "$ROOT/infra/$f" "$FR/infra/"; done
+  jq --argjson e "$1" '.llm.expose = $e' "$ROOT/hosts/windows/rex/wsl.json" >"$FR/hosts/windows/rex/wsl.json"
+  git -C "$FR" init -q
+  git -C "$FR" add -A
+  git -C "$FR" -c user.name=t -c user.email=t@t commit -q -m fixture
+  export SYNC_ROOT=$FR
+  HS_TOKEN=hstoken_abcdefghijklmnopqrstuvwxyz
+  printf '{"rex-wsl":{"url":"https://hindsight.fixture.example","token":"%s"}}' "$HS_TOKEN" >"$S/vault/VM_HINDSIGHT"
+}
+
+payload() { echo "$T/b/wsl-payload"; }
+
+test_the_payload_dir_holds_the_six_files_with_the_right_content() {
+  world
+  frepo true
+  sync
+  assert_rc "sync" "$rc" 0
+  assert_eq "the six files" "authorized_keys hindsight.env llm.env skills.tar src.rev src.tar" "$(ls "$(payload)" | tr '\n' ' ' | sed 's/ $//')"
+  assert_eq "authorized_keys is the Mac's key" "$(cat "$T_HOME/.ssh/id_ed25519.pub")" "$(cat "$(payload)/authorized_keys")"
+  assert_eq "src.rev is the commit" "$(git -C "$FR" rev-parse HEAD)" "$(cat "$(payload)/src.rev")"
+  assert_eq "llm.env is one KEY=key line, the vault's key" "LLAMA_SWAP_API_KEY=$(jq -r .rex "$S/vault/WSL_LLM_KEYS")" "$(cat "$(payload)/llm.env")"
+  assert_eq "the key has the shape the guard wants" "1" "$(grep -cE '^LLAMA_SWAP_API_KEY=sk-[A-Za-z0-9+/]{64}$' "$(payload)/llm.env")"
+  assert_has "hindsight.env has the token" "$(payload)/hindsight.env" "HINDSIGHT_API_TOKEN='$HS_TOKEN'"
+  assert_has "hindsight.env has the url" "$(payload)/hindsight.env" "HINDSIGHT_API_URL='https://hindsight.fixture.example'"
+  assert_eq "skills.tar holds the skills" "alpha beta" "$(tar -tf "$(payload)/skills.tar" | sed -n 's|^\./\([a-z]*\)/\{0,1\}$|\1|p' | tr '\n' ' ' | sed 's/ $//')"
+  assert_eq "src.tar is the commit's tree" "$(git -C "$FR" archive HEAD | shasum -a 256)" "$(shasum -a 256 <"$(payload)/src.tar")"
+}
+
+test_src_tar_is_head_not_the_working_tree_and_a_dirty_tree_warns() {
+  world
+  frepo false
+  echo '# staged edit' >>"$FR/home/omp/config.yml"
+  echo new >"$FR/staged-new.txt"
+  git -C "$FR" add home/omp/config.yml staged-new.txt
+  sync
+  assert_rc "sync" "$rc" 0
+  assert_eq "the archived config.yml is HEAD's" "$(git -C "$FR" show HEAD:home/omp/config.yml | shasum -a 256)" "$(tar -xOf "$(payload)/src.tar" home/omp/config.yml | shasum -a 256)"
+  assert_eq "a staged new file is absent" "" "$(tar -tf "$(payload)/src.tar" | grep staged-new || true)"
+  assert_eq "src.rev is still HEAD" "$(git -C "$FR" rev-parse HEAD)" "$(cat "$(payload)/src.rev")"
+  assert_eq "one warn line" "1" "$(grep -c '^warn:' "$T/out")"
+  assert_has "naming the changed file" "$T/out" "home/omp/config.yml"
+  git -C "$FR" -c user.name=t -c user.email=t@t commit -q -m more
+  sync
+  assert_eq "a clean tree has no warn line" "0" "$(grep -c '^warn:' "$T/out")"
+}
+
+test_no_payload_file_or_secret_reaches_stdout_and_secret_files_are_mode_600() {
+  world
+  frepo true
+  sync
+  assert_rc "sync" "$rc" 0
+  local k
+  k=$(jq -r .rex "$S/vault/WSL_LLM_KEYS")
+  assert_eq "the key is not printed" "0" "$(grep -cF "$k" "$T/out" "$T/err" | awk -F: '{s+=$2} END{print s+0}')"
+  assert_eq "the Hindsight token is not printed" "0" "$(grep -cF "$HS_TOKEN" "$T/out" "$T/err" | awk -F: '{s+=$2} END{print s+0}')"
+  assert_eq "no payload file name on stdout" "" "$(grep -E 'llm\.env|hindsight\.env|authorized_keys|skills\.tar|src\.tar' "$T/out" || true)"
+  assert_eq "llm.env is mode 600" "600" "$(stat -f %Lp "$(payload)/llm.env")"
+  assert_eq "hindsight.env is mode 600" "600" "$(stat -f %Lp "$(payload)/hindsight.env")"
+}
+
+test_the_llm_key_is_made_once_and_kept() {
+  world
+  frepo true
+  sync
+  assert_rc "first" "$rc" 0
+  assert_eq "one write to WSL_LLM_KEYS" "1" "$(grep -c 'secretspec set WSL_LLM_KEYS' "$S/calls")"
+  local first
+  first=$(cat "$(payload)/llm.env")
+  sync
+  assert_rc "second" "$rc" 0
+  assert_eq "still one write" "1" "$(grep -c 'secretspec set WSL_LLM_KEYS' "$S/calls")"
+  assert_eq "the same key" "$first" "$(cat "$(payload)/llm.env")"
+  sync --check
+  assert_rc "check with the key present" "$rc" 0
+}
+
+test_check_never_makes_the_llm_key() {
+  world
+  frepo true
+  sync
+  rm "$S/vault/WSL_LLM_KEYS"
+  : >"$S/calls"
+  sync --check
+  assert_rc "check" "$rc" 1
+  assert_has "says why" "$T/err" "WSL_LLM_KEYS"
+  assert_lacks "no vault write" "$S/calls" "secretspec set"
+  assert_lacks "nothing is sent" "$S/calls" "scp"
+}
+
+test_without_expose_there_is_no_llm_env_and_no_key_is_made() {
+  world
+  frepo false
+  sync
+  assert_rc "sync" "$rc" 0
+  assert_absent "no llm.env" "$(payload)/llm.env"
+  assert_lacks "WSL_LLM_KEYS is not even read" "$S/calls" "WSL_LLM_KEYS"
+}
+
+test_without_a_hindsight_entry_there_is_no_hindsight_env() {
+  world
+  frepo false
+  printf '{}' >"$S/vault/VM_HINDSIGHT"
+  sync
+  assert_rc "sync" "$rc" 0
+  assert_absent "no hindsight.env" "$(payload)/hindsight.env"
+  assert_eq "the other files are there" "authorized_keys skills.tar src.rev src.tar" "$(ls "$(payload)" | tr '\n' ' ' | sed 's/ $//')"
 }
 
 test_apply_ps1_is_ascii() {

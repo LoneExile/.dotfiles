@@ -129,6 +129,63 @@ while IFS= read -r l; do
 done < <(find "$stage/skills" -type l)
 # shellcheck disable=SC2086 # one skill name per line
 printf '%s\n' $names >"$stage/skills.txt"
+
+# The WSL guest's payloads (wsl-payload/): what apply.ps1 pushes into the distro. The source is the committed tree
+# (git archive HEAD, with its commit in src.rev), never the working tree; the secrets (llm.env, hindsight.env) are
+# made mode 600, are written to files only, and are never printed.
+if [ -f "$hostdir/wsl.json" ]; then
+  wp=$stage/wsl-payload
+  mkdir -p "$wp" || die "cannot create the WSL payload"
+  macpub=${WIN_SYNC_MAC_PUBKEY:-$HOME/.ssh/id_ed25519.pub}
+  [ -s "$macpub" ] && ssh-keygen -l -f "$macpub" >/dev/null 2>&1 ||
+    die "no usable public key of this Mac at $macpub for the WSL guest's root (set WIN_SYNC_MAC_PUBKEY to another .pub file)"
+  cat "$macpub" >"$wp/authorized_keys" || die "cannot copy the Mac's public key"
+
+  rev=$(git -C "$repo" rev-parse --verify -q HEAD) || die "$repo has no commit to ship to the WSL guest (git archive HEAD)"
+  dirty=$(git -C "$repo" status --porcelain --untracked-files=no | sed 's/^...//' | head -n 3 | paste -sd, - | sed 's/,/, /g')
+  if [ -n "$dirty" ]; then
+    printf 'warn: uncommitted changes (%s) are not shipped to the WSL guest, only the commit %s\n' "$dirty" "${rev:0:12}"
+  fi
+  git -C "$repo" archive --format=tar HEAD >"$wp/src.tar" || die "git archive HEAD failed"
+  printf '%s\n' "$rev" >"$wp/src.rev"
+
+  # Deterministic: a fixed order, owner 0, and the skills' own modification times, so that the same skills hash the same.
+  (cd "$stage/skills" && find . -mindepth 1 | LC_ALL=C sort >"$work/skills.list") || die "cannot list the skills"
+  (cd "$stage/skills" && COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --numeric-owner -n -cf "$wp/skills.tar" -T "$work/skills.list") ||
+    die "cannot pack the skills for the WSL guest"
+
+  # The Hindsight file of the guest: vm-sync's entry and gate check, keyed <name>-wsl; no entry, no file.
+  entry=$(SECRETSPEC_FILE=$repo/infra/secretspec.toml SECRETSPEC_REASON="win-sync $name" bash "$repo/infra/vm-hindsight-entry.sh" "$name-wsl") || exit 1
+  if [ -n "$entry" ]; then
+    printf '%s\n' "$entry" | python3 "$repo/infra/vm-hindsight-health.py" ||
+      die "Hindsight: the gate did not accept the key of $name-wsl (see above): no Hindsight file is shipped"
+    { IFS= read -r hs_url; IFS= read -r hs_key; } <<<"$entry"
+    printf '%s\nHINDSIGHT_API_URL=%s\nHINDSIGHT_API_TOKEN=%s\n' \
+      '# win-sync: written from the vault map VM_HINDSIGHT; win-sync removes it when the host has no entry' "'$hs_url'" "'$hs_key'" >"$wp/hindsight.env"
+    chmod 600 "$wp/hindsight.env"
+    hs_key="" entry=""
+  fi
+
+  # The LLM key: one entry of WSL_LLM_KEYS per host, made the first time llm.expose is true and kept (a reinstall
+  # gets the same key back, so clients keep working).
+  if [ "$(jq -r '.llm.expose // false' "$hostdir/wsl.json")" = true ]; then
+    export SECRETSPEC_FILE=$repo/infra/secretspec.toml
+    llm=$(map_get WSL_LLM_KEYS "$name") || die "cannot read WSL_LLM_KEYS from the vault (seed it with {})"
+    if [ -z "$llm" ]; then
+      [ -z "$check" ] || die "no LLM key for $name in the vault map WSL_LLM_KEYS yet: run win-sync without --check, which makes one"
+      llm="sk-$(openssl rand -base64 48 | tr -d '\n')"
+      [[ $llm =~ ^[A-Za-z0-9._~+/=-]{32,}$ ]] || die "openssl made no usable LLM key"
+      map_put WSL_LLM_KEYS "$name" "$llm"
+      echo "win-sync: made an LLM key for $name and stored it in the vault map WSL_LLM_KEYS"
+    fi
+    unset SECRETSPEC_FILE
+    [[ $llm =~ ^[A-Za-z0-9._~+/=-]{32,}$ ]] || die "the LLM key of $name in WSL_LLM_KEYS has an unexpected shape (32 or more of A-Za-z0-9._~+/=-)"
+    printf 'LLAMA_SWAP_API_KEY=%s\n' "$llm" >"$wp/llm.env"
+    chmod 600 "$wp/llm.env"
+    llm=""
+  fi
+  chmod 600 "$wp/authorized_keys"
+fi
 cp "$repo/hosts/windows/apply.ps1" "$stage/apply.ps1" || die "cannot copy apply.ps1"
 
 COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --no-xattrs -czf "$work/bundle.tgz" -C "$stage" . ||

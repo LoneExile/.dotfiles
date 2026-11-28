@@ -29,8 +29,9 @@ apply.ps1 installs from:
                                      macOS-only options left out
     winget.txt                       the package ids of hosts/windows/NAME/winget.txt
     wsl.json, wsl/wslconfig          only when hosts/windows/NAME/wsl.json exists: that file plus "allow", the
-                                     subnets that may reach the WSL guest (ALLOW below), and the .wslconfig it
-                                     describes (delivered by files.tsv)
+                                     subnets that may reach the WSL guest (ALLOW below), and "flake", the
+                                     NixOS configuration the guest activates (NAME-wsl); and the .wslconfig it
+                                     describes (delivered by files.tsv). win-sync writes wsl-payload/ itself.
 
 Exit 0, 1 with one line on stderr, or 3: rendered, but ALLOW was bad.
 """
@@ -261,6 +262,7 @@ def render_wsl(repo, name, stage, allow_raw):
     except AllowError as e:
         cfg["allow"] = []
         bad = e
+    cfg["flake"] = f"{name}-wsl"
     (stage / "wsl.json").write_text(json.dumps(cfg, indent=2) + "\n")
     (stage / "wsl").mkdir(parents=True, exist_ok=True)
     (stage / "wsl" / "wslconfig").write_text(wslconfig_text(cfg))

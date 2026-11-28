@@ -18,9 +18,15 @@
 #   wsl      only with wsl.json in the bundle: the GPU driver version (drift only, never installed); WSL itself
 #            (>= 2.4.4: VirtualMachinePlatform and the pinned MSI, hash checked here; a reboot is never done: it
 #            is reported and the step stops); the pinned distro image imported when no distro of that name
-#            exists (a distro that exists is kept, never imported over or started); the per-user at-logon task
+#            exists (a distro that exists is kept, never imported over or started; the import records the
+#            distro's Lxss GUID in %LOCALAPPDATA%\dotfiles\wsl-<distro>.guid); the per-user at-logon task
 #            dotfiles-wsl-start; the Hyper-V firewall rules dotfiles-wsl-* for the allowed subnets (none when
-#            "allow" is empty: an error line). ~/.wslconfig comes through files.tsv. Nothing is removed.
+#            "allow" is empty: an error line); then, only into a distro whose GUID is the recorded one,
+#            wsl-payload/ (root's authorized_keys, the source of the committed tree and, when its commit
+#            differs from /var/lib/dotfiles/src.rev, the nixos-rebuild of it; hindsight.env, llm.env and the
+#            skills for lex). ~/.wslconfig comes through files.tsv. Nothing is removed (but the hindsight.env
+#            this sync wrote, once the host has no Hindsight entry). Terminating the distro is the one
+#            stop it does (after the first activation).
 # -Check changes nothing and prints drift for what the sync would change.
 # Exit 0, or 1 on an error, and with -Check on any drift.
 param(
@@ -333,7 +339,7 @@ function Get-WslDistros {
 
 function Sync-WslDistro($cfg) {
   $distro = $cfg.distro
-  if (@(Get-WslDistros) -contains $distro) { Say 'kept' "wsl distro ${distro}: exists, left as it is (never imported over, started or activated here)"; return }
+  if (@(Get-WslDistros) -contains $distro) { Say 'kept' "wsl distro ${distro}: exists, left as it is (never imported over or started here)"; return }
   if ($Check) { Say 'drift' "wsl distro ${distro}: is not imported"; return }
   $where = $cfg.installPath
   $drive = if ($where) { ([string]$where).Substring(0, 1) } else { $env:SystemDrive.Substring(0, 1) }
@@ -344,7 +350,10 @@ function Sync-WslDistro($cfg) {
   if ($where) { $argv += @('--location', [string]$where) }
   $r = Run-Wsl $argv
   if ($r.Code -ne 0) { Say 'error' "wsl distro ${distro}: import failed (exit $($r.Code)): $(Tail $r.Output)"; return }
-  Say 'changed' "wsl distro ${distro}: imported from the pinned image $($cfg.image.version) (not started)"
+  $guid = Get-WslGuid $distro
+  if (-not $guid) { Say 'error' "wsl distro ${distro}: imported, but the registry holds no Lxss entry of that name"; return }
+  Write-Stamp (Join-Path $state "wsl-$distro.guid") $guid
+  Say 'changed' "wsl distro ${distro}: imported from the pinned image $($cfg.image.version) (not started; GUID recorded)"
 }
 
 function Sync-WslStartTask($cfg) {
@@ -415,6 +424,240 @@ function Sync-WslFirewall($cfg) {
   if ($cfg.llm.expose) { Sync-WslFirewallRule 'dotfiles-wsl-llm' 'dotfiles WSL LLM' ([int]$cfg.llm.port) $allow }
 }
 
+# ---- wsl-activate: the payloads and the NixOS activation inside the distro --------------------------------------
+
+$wslPayloadMark = '# win-sync: written from the vault map VM_HINDSIGHT; win-sync removes it when the host has no entry'
+
+# The Lxss subkey (a GUID in braces) of the imported distro NAME, or '' when there is none.
+function Get-WslGuid([string]$distro) {
+  $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+  if (-not (Test-Path -LiteralPath $key)) { return '' }
+  foreach ($sub in Get-ChildItem -LiteralPath $key) {
+    $n = (Get-ItemProperty -LiteralPath $sub.PSPath).PSObject.Properties['DistributionName']
+    if ($n -and ([string]$n.Value) -ceq $distro) { return [string]$sub.PSChildName }
+  }
+  return ''
+}
+
+# A command in the distro as USER. TOKENS are plain words (no spaces, quotes or shell characters): wsl.exe hands
+# them to the guest's shell.
+function Invoke-Guest([string]$distro, [string]$user, [string[]]$tokens) {
+  return Run-Wsl (@('-d', $distro, '-u', $user, '--') + $tokens)
+}
+
+# The same with a file as the command's stdin. PowerShell 5.1 pipes text, not bytes, so the redirection is made by
+# Start-Process (and the output comes back through two temporary files).
+function Invoke-GuestIn([string]$distro, [string]$user, [string]$argline, [string]$stdin) {
+  $env:WSL_UTF8 = '1'
+  $out = [IO.Path]::GetTempFileName()
+  $err = [IO.Path]::GetTempFileName()
+  try {
+    $p = Start-Process -FilePath 'wsl.exe' -ArgumentList "-d $distro -u $user -- $argline" -RedirectStandardInput $stdin -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -Wait -PassThru
+    $text = ([IO.File]::ReadAllText($out) + [IO.File]::ReadAllText($err)).Trim()
+    return @{ Code = $p.ExitCode; Output = $text }
+  } finally {
+    Remove-Item -Force -LiteralPath $out, $err -ErrorAction SilentlyContinue
+  }
+}
+
+# A bash script as the command's stdin (`bash -s`), written with LF line ends and no byte order mark.
+function Invoke-GuestScript([string]$distro, [string]$user, [string]$text) {
+  $f = [IO.Path]::GetTempFileName()
+  try {
+    [IO.File]::WriteAllText($f, ($text -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
+    return Invoke-GuestIn $distro $user 'bash -s' $f
+  } finally {
+    Remove-Item -Force -LiteralPath $f -ErrorAction SilentlyContinue
+  }
+}
+
+function Test-WslRunning([string]$distro) {
+  $r = Run-Wsl @('--list', '--running', '--quiet')
+  if ($r.Code -ne 0) { return $false }
+  return (@($r.Output -split "`r?`n" | ForEach-Object { $_.Trim() }) -ccontains $distro)
+}
+
+# The text of a file in the distro, or $null when it cannot be read.
+function Read-GuestFile([string]$distro, [string]$user, [string]$path) {
+  $r = Invoke-Guest $distro $user @('cat', $path)
+  if ($r.Code -ne 0) { return $null }
+  return $r.Output
+}
+
+# Install SRCFILE as DEST (mode 600, owned by USER, who writes it) when its hash or mode differs; the directory
+# above it is made mode 700 first and the file comes through DEST.new, so no secret is ever readable by others.
+function Sync-WslFile($cfg, [string]$user, [string]$label, [string]$srcFile, [string]$dest) {
+  $script:wslFileChanged = $false
+  $distro = $cfg.distro
+  $want = Hash $srcFile
+  $have = ''
+  $r = Invoke-Guest $distro $user @('sha256sum', $dest)
+  if ($r.Code -eq 0 -and $r.Output -match '^([0-9a-f]{64})\s') { $have = $Matches[1] }
+  $mode = ''
+  if ($have) {
+    $m = Invoke-Guest $distro $user @('stat', '-c', '%a', $dest)
+    if ($m.Code -eq 0) { $mode = $m.Output }
+  }
+  if ($have -eq $want -and $mode -eq '600') { Say 'ok' "wsl ${label}: $dest"; return }
+  if ($Check) { Say 'drift' "wsl ${label}: $dest $(if ($have) { 'differs' } else { 'is missing' })"; return }
+  $dir = $dest.Substring(0, $dest.LastIndexOf('/'))
+  foreach ($argv in @(@('mkdir', '-p', '-m', '700', $dir), @('chmod', '700', $dir))) {
+    $r = Invoke-Guest $distro $user $argv
+    if ($r.Code -ne 0) { Say 'error' "wsl ${label}: $($argv[0]) of $dir failed: $(Tail $r.Output)"; return }
+  }
+  $r = Invoke-GuestIn $distro $user "dd of=$dest.new status=none" $srcFile
+  if ($r.Code -ne 0) { Say 'error' "wsl ${label}: writing $dest failed: $(Tail $r.Output)"; return }
+  foreach ($argv in @(@('chmod', '600', "$dest.new"), @('mv', '-f', "$dest.new", $dest))) {
+    $r = Invoke-Guest $distro $user $argv
+    if ($r.Code -ne 0) { Say 'error' "wsl ${label}: $($argv[0]) of $dest failed: $(Tail $r.Output)"; return }
+  }
+  Say 'changed' "wsl ${label}: $dest installed (mode 600, owner $user)"
+  $script:wslFileChanged = $true
+}
+
+# root's authorized_keys (the Mac's key), which agent-dev copies to /etc/ssh/agent-authorized-keys at activation; a
+# change after the activation is copied the same way at once.
+function Sync-WslKeys($cfg, [string]$payload) {
+  $distro = $cfg.distro
+  Sync-WslFile $cfg 'root' 'authorized_keys' (Join-Path $payload 'authorized_keys') '/root/.ssh/authorized_keys'
+  if (-not $script:wslFileChanged) { return }
+  $r = Invoke-Guest $distro 'root' @('test', '-e', '/etc/ssh/agent-authorized-keys')
+  if ($r.Code -ne 0) { return }
+  $r = Invoke-Guest $distro 'root' @('install', '-m', '644', '-o', 'root', '-g', 'root', '/root/.ssh/authorized_keys', '/etc/ssh/agent-authorized-keys')
+  if ($r.Code -ne 0) { Say 'error' "wsl authorized_keys: copying to /etc/ssh/agent-authorized-keys failed: $(Tail $r.Output)"; return }
+  Say 'changed' 'wsl authorized_keys: copied to /etc/ssh/agent-authorized-keys'
+}
+
+# The source tree (git archive HEAD) at /var/lib/dotfiles/src, and the activation, only when src.rev of the bundle
+# differs from /var/lib/dotfiles/src.rev, which is written last, after a successful activation. The first one (no
+# src.rev yet) is `nixos-rebuild boot`, never switch, followed by the restart NixOS-WSL asks for after a change of
+# the default user; later ones switch.
+function Sync-WslSource($cfg, [string]$payload) {
+  $distro = $cfg.distro
+  $revFile = Join-Path $payload 'src.rev'
+  $rev = ([IO.File]::ReadAllText($revFile)).Trim()
+  if ($rev -notmatch '^[0-9a-f]{40,64}$') { throw 'src.rev in the bundle is not a commit id' }
+  $flake = [string]$cfg.flake
+  if ($flake -notmatch '^[a-z0-9][a-z0-9-]*$') { throw 'wsl.json has no usable flake name' }
+  $have = Read-GuestFile $distro 'root' '/var/lib/dotfiles/src.rev'
+  if ($have -ceq $rev) { Say 'ok' "wsl source: /var/lib/dotfiles/src.rev is $($rev.Substring(0, 12))"; return }
+  $first = ($null -eq $have)
+  $verb = if ($first) { 'boot' } else { 'switch' }
+  if ($Check) { Say 'drift' "wsl source: $($rev.Substring(0, 12)) is not activated (nixos-rebuild $verb would run)"; return }
+
+  $steps = @(
+    @('mkdir', '-p', '/var/lib/dotfiles'),
+    @('rm', '-rf', '/var/lib/dotfiles/src.new'),
+    @('mkdir', '/var/lib/dotfiles/src.new'))
+  foreach ($argv in $steps) {
+    $r = Invoke-Guest $distro 'root' $argv
+    if ($r.Code -ne 0) { Say 'error' "wsl source: $($argv[0]) failed: $(Tail $r.Output)"; return }
+  }
+  $r = Invoke-GuestIn $distro 'root' 'tar -xf - --no-same-owner -C /var/lib/dotfiles/src.new' (Join-Path $payload 'src.tar')
+  if ($r.Code -ne 0) { Say 'error' "wsl source: unpacking src.tar failed: $(Tail $r.Output)"; return }
+  foreach ($argv in @(@('rm', '-rf', '/var/lib/dotfiles/src'), @('mv', '/var/lib/dotfiles/src.new', '/var/lib/dotfiles/src'))) {
+    $r = Invoke-Guest $distro 'root' $argv
+    if ($r.Code -ne 0) { Say 'error' "wsl source: $($argv[0]) failed: $(Tail $r.Output)"; return }
+  }
+
+  $script = "set -e`n"
+  if ($first) { $script += "export NIX_CONFIG='experimental-features = nix-command flakes'`n" }
+  $script += "nixos-rebuild $verb --flake path:/var/lib/dotfiles/src#$flake 2>&1`n"
+  $r = Invoke-GuestScript $distro 'root' $script
+  if ($r.Code -ne 0) { Say 'error' "wsl source: nixos-rebuild $verb failed (exit $($r.Code)): $(Tail $r.Output)"; return }
+  if ($first) {
+    # The distro is stopped and started once as root, and stopped again, so that the default user of the new
+    # configuration is the one that counts (NixOS-WSL: change-username). This is not a Windows reboot.
+    $r = Run-Wsl @('--terminate', $distro)
+    if ($r.Code -ne 0) { Say 'error' "wsl source: wsl --terminate failed: $(Tail $r.Output)"; return }
+    $r = Invoke-Guest $distro 'root' @('true')
+    if ($r.Code -ne 0) { Say 'error' "wsl source: the restart as root failed: $(Tail $r.Output)"; return }
+    $r = Run-Wsl @('--terminate', $distro)
+    if ($r.Code -ne 0) { Say 'error' "wsl source: the second wsl --terminate failed: $(Tail $r.Output)"; return }
+  }
+  $r = Invoke-GuestIn $distro 'root' 'dd of=/var/lib/dotfiles/src.rev status=none' $revFile
+  if ($r.Code -ne 0) { Say 'error' "wsl source: writing src.rev failed: $(Tail $r.Output)"; return }
+  Say 'changed' "wsl source: $($rev.Substring(0, 12)) activated (nixos-rebuild $verb of $flake)"
+}
+
+# True when the user lex exists in the distro (it does only after the first activation).
+function Test-WslLex([string]$distro) {
+  return ((Invoke-Guest $distro 'root' @('id', '-u', 'lex')).Code -eq 0)
+}
+
+function Sync-WslHindsight($cfg, [string]$payload) {
+  $distro = $cfg.distro
+  if (-not (Test-WslLex $distro)) { Say 'kept' 'wsl hindsight.env: the user lex does not exist yet'; return }
+  $dest = '/home/lex/.config/dotfiles/hindsight.env'
+  $src = Join-Path $payload 'hindsight.env'
+  if (Test-Path -LiteralPath $src) { Sync-WslFile $cfg 'lex' 'hindsight.env' $src $dest; return }
+  # No entry for this host: remove the file, but only one this sync wrote (its first line is the mark).
+  $r = Invoke-Guest $distro 'lex' @('head', '-n', '1', $dest)
+  if ($r.Code -ne 0) { Say 'ok' 'wsl hindsight.env: none wanted, none there'; return }
+  if ($r.Output -cne $wslPayloadMark) { Say 'kept' "wsl hindsight.env: $dest is not the sync's, left alone"; return }
+  if ($Check) { Say 'drift' "wsl hindsight.env: $dest should be removed (no Hindsight entry for this host)"; return }
+  $r = Invoke-Guest $distro 'lex' @('rm', '-f', $dest)
+  if ($r.Code -ne 0) { Say 'error' "wsl hindsight.env: removing $dest failed: $(Tail $r.Output)"; return }
+  Say 'changed' "wsl hindsight.env: $dest removed (no Hindsight entry for this host)"
+}
+
+# llm.env is shipped only while llm.expose is true; a file already there is never removed.
+function Sync-WslLlm($cfg, [string]$payload) {
+  $src = Join-Path $payload 'llm.env'
+  if (-not (Test-Path -LiteralPath $src)) { Say 'ok' 'wsl llm.env: llm.expose is false, none shipped'; return }
+  if (-not (Test-WslLex $cfg.distro)) { Say 'kept' 'wsl llm.env: the user lex does not exist yet'; return }
+  Sync-WslFile $cfg 'lex' 'llm.env' $src '/home/lex/.config/dotfiles/llm.env'
+}
+
+# The skills of skills.txt, from skills.tar: each skill directory replaced whole; nothing else in
+# ~/.omp/agent/skills is touched. A stamp in lex's state directory holds the hash of the tar last unpacked.
+function Sync-WslSkills($cfg, [string]$payload) {
+  $distro = $cfg.distro
+  if (-not (Test-WslLex $distro)) { Say 'kept' 'wsl skills: the user lex does not exist yet'; return }
+  $tar = Join-Path $payload 'skills.tar'
+  $names = @(Bundle-Lines 'skills.txt')
+  foreach ($n in $names) { if ($n -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "not a usable skill name: $n" } }
+  $want = Hash $tar
+  $stamp = '/home/lex/.local/state/dotfiles/win-skills.sha256'
+  if ((Read-GuestFile $distro 'lex' $stamp) -ceq $want) { Say 'ok' "wsl skills: $($names.Count) in ~/.omp/agent/skills"; return }
+  if ($Check) { Say 'drift' 'wsl skills: differ from the bundle'; return }
+  $stage = '/home/lex/.cache/dotfiles-win-skills'
+  foreach ($argv in @(@('rm', '-rf', $stage), @('mkdir', '-p', $stage))) {
+    $r = Invoke-Guest $distro 'lex' $argv
+    if ($r.Code -ne 0) { Say 'error' "wsl skills: $($argv[0]) failed: $(Tail $r.Output)"; return }
+  }
+  $r = Invoke-GuestIn $distro 'lex' "tar -xf - --no-same-owner -C $stage" $tar
+  if ($r.Code -ne 0) { Say 'error' "wsl skills: unpacking skills.tar failed: $(Tail $r.Output)"; return }
+  $script = "set -e`ncd $stage`nmkdir -p /home/lex/.omp/agent/skills /home/lex/.local/state/dotfiles`n"
+  foreach ($n in $names) { $script += "rm -rf /home/lex/.omp/agent/skills/$n`nmv $n /home/lex/.omp/agent/skills/$n`n" }
+  $script += "cd /`nrm -rf $stage`nprintf '%s\n' $want > $stamp`n"
+  $r = Invoke-GuestScript $distro 'lex' $script
+  if ($r.Code -ne 0) { Say 'error' "wsl skills: placing them failed: $(Tail $r.Output)"; return }
+  Say 'changed' "wsl skills: $($names.Count) mirrored into ~/.omp/agent/skills"
+}
+
+# Runs only on a distro this sync imported itself: Sync-WslDistro records the Lxss GUID it got, and the GUID of
+# the distro of that name must still be that one (a distro made by hand, or removed and made again, is left alone).
+# Payload order: root's key and the source (with the activation) first, then what belongs to lex, who exists only
+# after the first activation.
+function Sync-WslActivate($cfg) {
+  $distro = $cfg.distro
+  $recorded = Read-Stamp (Join-Path $state "wsl-$distro.guid")
+  $current = Get-WslGuid $distro
+  if (-not $recorded -or -not $current -or $current -cne $recorded) {
+    Say 'kept' "wsl activate: $distro is not a distro this sync imported (no matching record of its GUID): nothing is installed into it"
+    return
+  }
+  $payload = Join-Path $Bundle 'wsl-payload'
+  if (-not (Test-Path -LiteralPath $payload)) { Say 'error' 'wsl activate: the bundle has no wsl-payload'; return }
+  if ($Check -and -not (Test-WslRunning $distro)) {
+    Say 'drift' "wsl activate: $distro is not running, so its payloads cannot be compared without starting it"
+    return
+  }
+  foreach ($item in 'Sync-WslKeys', 'Sync-WslSource', 'Sync-WslHindsight', 'Sync-WslLlm', 'Sync-WslSkills') {
+    try { & $item $cfg $payload } catch { Say 'error' "${item}: $($_.Exception.Message)" }
+  }
+}
 function Sync-Wsl {
   $file = Join-Path $Bundle 'wsl.json'
   if (-not (Test-Path -LiteralPath $file)) { return }
@@ -422,7 +665,7 @@ function Sync-Wsl {
   try { Sync-WslGpu $cfg } catch { Say 'error' "Sync-WslGpu: $($_.Exception.Message)" }
   try { Sync-WslInstall $cfg } catch { Say 'error' "Sync-WslInstall: $($_.Exception.Message)"; return }
   if (-not $script:wslReady) { return }
-  foreach ($item in 'Sync-WslDistro', 'Sync-WslStartTask', 'Sync-WslFirewall') {
+  foreach ($item in 'Sync-WslDistro', 'Sync-WslStartTask', 'Sync-WslFirewall', 'Sync-WslActivate') {
     try { & $item $cfg } catch { Say 'error' "${item}: $($_.Exception.Message)" }
   }
 }
