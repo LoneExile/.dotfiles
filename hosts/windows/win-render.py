@@ -6,8 +6,8 @@
 REPO is the dotfiles checkout, NAME the host (hosts/windows/NAME/), STAGE the bundle directory,
 SSH_SETTINGS the Mac's programs.ssh.settings as JSON (nix eval --json), TERN_DIR the Mac's Tern directory
 (its host list `hosts` and its pins `known_hosts`), TARGET_ADDRESS the Windows host's address and MAC_LINE
-the Mac's own Tern line, <user>@<endpoint id><tab><name>, ALLOW a comma-separated list of subnets that win-sync
-already checked (empty: none, so the host opens no firewall rule for WSL). win-sync writes the secret files first
+the Mac's own Tern line, <user>@<endpoint id><tab><name>, ALLOW the raw WSL_ALLOW_SUBNETS (comma-separated
+subnets; checked here: when bad the bundle holds "allow": [] and the exit status is 3). win-sync writes the secret files first
 (omp/env, ssh/id_ed25519 and its .pub); this script writes everything else, and files.tsv, the table
 apply.ps1 installs from:
 
@@ -32,10 +32,11 @@ apply.ps1 installs from:
                                      subnets that may reach the WSL guest (ALLOW below), and the .wslconfig it
                                      describes (delivered by files.tsv)
 
-Exit 0, or 1 with one line on stderr.
+Exit 0, 1 with one line on stderr, or 3: rendered, but ALLOW was bad.
 """
 
 import hashlib
+import ipaddress
 import json
 import re
 import shutil
@@ -214,6 +215,30 @@ def copy(src, dst):
     shutil.copyfile(src, dst)
 
 
+class AllowError(Exception):
+    pass
+
+
+def parse_allow(raw):
+    """The subnets of WSL_ALLOW_SUBNETS (comma-separated), or AllowError. Nothing wide: no unspecified address, no /0, no IPv4 prefix
+    shorter than /8, no IPv6 prefix shorter than /32, no empty entry."""
+    if not raw.strip():
+        raise AllowError("WSL_ALLOW_SUBNETS is unset or empty")
+    out = []
+    for tok in raw.split(","):
+        tok = "".join(tok.split())
+        if not tok:
+            raise AllowError("WSL_ALLOW_SUBNETS has an empty entry")
+        try:
+            net = ipaddress.ip_network(tok, strict=False)
+        except ValueError:
+            raise AllowError(f"WSL_ALLOW_SUBNETS entry {tok!r} is not an address or subnet")
+        if net.network_address.is_unspecified or net.prefixlen < (8 if net.version == 4 else 32):
+            raise AllowError(f"WSL_ALLOW_SUBNETS entry {tok!r} is too wide (want /8 or longer for IPv4, /32 or longer for IPv6)")
+        out.append(tok)
+    return out
+
+
 def wslconfig_text(cfg):
     lines = ["[wsl2]", "networkingMode=mirrored"]
     for key in ("memory", "swap", "processors"):
@@ -223,20 +248,26 @@ def wslconfig_text(cfg):
     return "\n".join(lines) + "\n\n[general]\ninstanceIdleTimeout=-1\n"
 
 
-def render_wsl(repo, name, stage, allow):
-    """The wsl step's files, or nothing when the host has no wsl.json. Returns the files.tsv rows."""
+def render_wsl(repo, name, stage, allow_raw):
+    """The wsl step's files, or nothing when the host has no wsl.json. Returns the files.tsv rows and the
+    AllowError of a bad ALLOW (the bundle then holds "allow": [])."""
     src = repo / "hosts" / "windows" / name / "wsl.json"
     if not src.is_file():
-        return []
+        return [], None
     cfg = json.loads(src.read_text())
-    cfg["allow"] = list(allow)
+    bad = None
+    try:
+        cfg["allow"] = parse_allow(allow_raw)
+    except AllowError as e:
+        cfg["allow"] = []
+        bad = e
     (stage / "wsl.json").write_text(json.dumps(cfg, indent=2) + "\n")
     (stage / "wsl").mkdir(parents=True, exist_ok=True)
     (stage / "wsl" / "wslconfig").write_text(wslconfig_text(cfg))
-    return [("file", "wsl/wslconfig", "~/.wslconfig")]
+    return [("file", "wsl/wslconfig", "~/.wslconfig")], bad
 
 
-def render(repo, name, stage, ssh_settings, tern_dir, target_address, mac_line, allow=()):
+def render(repo, name, stage, ssh_settings, tern_dir, target_address, mac_line, allow_raw=""):
     host = repo / "hosts" / "windows" / name
     if not host.is_dir():
         raise RenderError(f"no host directory {host}")
@@ -280,8 +311,10 @@ def render(repo, name, stage, ssh_settings, tern_dir, target_address, mac_line, 
         ("secret", "ssh/id_ed25519", "~/.ssh/id_ed25519"),
         ("file", "ssh/id_ed25519.pub", "~/.ssh/id_ed25519.pub"),
     ]
-    rows += render_wsl(repo, name, stage, allow)
+    wsl_rows, bad_allow = render_wsl(repo, name, stage, allow_raw)
+    rows += wsl_rows
     (stage / "files.tsv").write_text("".join("\t".join(r) + "\n" for r in rows))
+    return bad_allow
 
 
 def main(argv):
@@ -290,11 +323,13 @@ def main(argv):
         return 2
     repo, name, stage, ssh_settings, tern_dir = (Path(a) for a in argv[1:6])
     try:
-        allow = [a for a in (argv[8].split(",") if len(argv) == 9 else []) if a]
-        render(repo, str(name), stage, ssh_settings, tern_dir, argv[6], argv[7], allow)
+        bad = render(repo, str(name), stage, ssh_settings, tern_dir, argv[6], argv[7], argv[8] if len(argv) == 9 else "")
     except (RenderError, OSError, ValueError) as e:
         print(f"win-sync: {e}", file=sys.stderr)
         return 1
+    if bad:
+        print(f"win-sync: error: {bad}", file=sys.stderr)
+        return 3
     return 0
 
 

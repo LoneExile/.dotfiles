@@ -14,8 +14,8 @@
 # the host reports drift instead, and a host with no key in the vault yet is an error.
 #
 # A host with a wsl.json also needs WSL_ALLOW_SUBNETS in ~/.config/dotfiles/win-sync-NAME.env on this Mac: the
-# comma-separated subnets that may reach its WSL guest (never in the repo). Unset, empty, or holding 0.0.0.0/0, ::/0
-# or an empty entry, it is an error, the bundle still goes with "allow": [] (the host then opens no firewall
+# comma-separated subnets that may reach its WSL guest (never in the repo). Unset, empty, or holding an entry that
+# does not parse, a /0, an IPv4 prefix shorter than /8, an IPv6 one shorter than /32 or an empty entry, it is an error, the bundle still goes with "allow": [] (the host then opens no firewall
 # rule for WSL), and the exit status is 1.
 #
 # The host key of ADDRESS must be pinned in ~/.ssh/known_hosts (StrictHostKeyChecking=yes, UpdateHostKeys=no):
@@ -99,34 +99,23 @@ eid=$("$tern_bin" remote host-key --user 2>/dev/null | jq -r '.endpoint_id // em
 mac_line="$(id -un)@$eid"$'\t'"$(hostname -s)"
 tern_dir=${WIN_SYNC_TERN_DIR:-$HOME/Library/Application Support/Tern}
 # The subnets that may reach the WSL guest: a plain KEY=value line, read, never sourced.
-allow="" allow_bad=""
+raw="" allow_bad=""
 if [ -f "$hostdir/wsl.json" ]; then
   envfile=$HOME/.config/dotfiles/win-sync-$name.env
-  raw=""
   if [ -f "$envfile" ]; then
     raw=$(sed -n 's/^WSL_ALLOW_SUBNETS=//p' "$envfile" | tail -n 1)
     raw=${raw%\"}
     raw=${raw#\"}
   fi
-  allow_bad=1
-  if [ -n "${raw//[[:space:]]/}" ]; then
-    allow_bad=""
-    IFS=, read -r -a toks <<<"$raw,"
-    for t in "${toks[@]}"; do
-      t=${t//[[:space:]]/}
-      if [ -z "$t" ] || [[ $t =~ ^(0\.0\.0\.0|::)(/0+)?$ ]] || [[ $t =~ /0+$ ]] || ! [[ $t =~ ^[0-9A-Fa-f:.]+(/[0-9]+)?$ ]]; then
-        allow_bad=1
-        break
-      fi
-      allow+="${allow:+,}$t"
-    done
-  fi
-  if [ -n "$allow_bad" ]; then
-    allow=""
-    printf 'win-sync: error: WSL_ALLOW_SUBNETS in %s is unset, empty, or holds 0.0.0.0/0, ::/0 or an empty or malformed entry (want comma-separated subnets, e.g. 10.0.10.0/24); the bundle goes with no allowed subnet, so the host opens no firewall rule for WSL\n' "$envfile" >&2
-  fi
 fi
-python3 "$repo/hosts/windows/win-render.py" "$repo" "$name" "$stage" "$work/ssh-settings.json" "$tern_dir" "$addr" "$mac_line" "$allow" || exit 1
+# win-render.py checks the subnets (exit 3: it rendered the bundle with "allow": [] and said why).
+python3 "$repo/hosts/windows/win-render.py" "$repo" "$name" "$stage" "$work/ssh-settings.json" "$tern_dir" "$addr" "$mac_line" "$raw"
+case $? in
+  0) ;;
+  3) allow_bad=1
+     printf 'win-sync: error: fix WSL_ALLOW_SUBNETS in %s (comma-separated subnets, e.g. 10.0.10.0/24); the bundle goes with no allowed subnet, so the host opens no firewall rule for WSL\n' "${envfile:-~/.config/dotfiles/win-sync-$name.env}" >&2 ;;
+  *) exit 1 ;;
+esac
 
 src=${SYNC_SKILLS_SRC:-$HOME/.skills-manager/skills}
 names=$(sync_skill_names "$src") || exit 1

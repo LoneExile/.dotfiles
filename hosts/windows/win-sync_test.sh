@@ -271,7 +271,7 @@ test_without_allowed_subnets_the_bundle_still_goes_with_an_empty_allow_and_the_s
 test_a_bad_allowed_subnet_is_refused_whatever_the_other_entries() {
   world
   local v
-  for v in "" "0.0.0.0/0" "::/0" "10.0.10.122,0.0.0.0/0" "::/0,10.0.10.122" "0.0.0.0" "::" "10.0.0.0/00" "10.0.10.122,,10.0.10.0/24" "10.0.10.122," "," " " "not-an-address"; do
+  for v in "" "0.0.0.0/0" "::/0" "10.0.10.122,0.0.0.0/0" "::/0,10.0.10.122" "0.0.0.0" "::" "10.0.0.0/00" "0.0.0.0/1" "::/1" "10.0.0.0/33" "abc" "dead" "10.0.10.122,,10.0.10.0/24" "10.0.10.122," "," " " "not-an-address"; do
     set_allow "$v"
     sync
     assert_rc "[$v]" "$rc" 1
@@ -298,7 +298,7 @@ test_wslconfig_adds_memory_swap_and_processors_only_when_set() {
   render_repo
   echo '{"distro":"D","wslconfig":{"memory":"16GB","swap":null,"processors":8}}' >"$R/hosts/windows/x/wsl.json"
   render
-  assert_rc "render" "$rc" 0
+  assert_rc "render, no allowed subnet" "$rc" 3
   assert_eq "the file" "$(printf '[wsl2]\nnetworkingMode=mirrored\nmemory=16GB\nprocessors=8\n\n[general]\ninstanceIdleTimeout=-1\n')" "$(cat "$T/stage/wsl/wslconfig")"
   assert_eq "allow defaults to empty" '[]' "$(jq -c .allow "$T/stage/wsl.json")"
 }

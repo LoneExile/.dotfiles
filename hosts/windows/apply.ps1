@@ -319,10 +319,16 @@ function Sync-WslInstall($cfg) {
   $script:wslReady = $true; return
 }
 
+# The names of the imported distros, from the registry (wsl.exe -l fails on a WSL with none).
 function Get-WslDistros {
-  $r = Run-Wsl @('-l', '-q')
-  if ($r.Code -ne 0) { throw "wsl.exe -l -q failed (exit $($r.Code)): $(Tail $r.Output)" }
-  return @(($r.Output -split "`r?`n") | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ })
+  $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+  if (-not (Test-Path -LiteralPath $key)) { return @() }
+  $names = @()
+  foreach ($sub in Get-ChildItem -LiteralPath $key) {
+    $n = (Get-ItemProperty -LiteralPath $sub.PSPath).PSObject.Properties['DistributionName']
+    if ($n) { $names += [string]$n.Value }
+  }
+  return $names
 }
 
 function Sync-WslDistro($cfg) {
@@ -375,27 +381,34 @@ function Normalize-Address([string]$a) {
 }
 
 function Sync-WslFirewallRule([string]$ruleName, [string]$display, [int]$port, [string[]]$allow) {
+  $joined = $allow -join ', '
   $rule = Get-NetFirewallHyperVRule -Name $ruleName -ErrorAction SilentlyContinue
   if ($rule) {
     $haveAddr = @($rule.RemoteAddresses | ForEach-Object { Normalize-Address ([string]$_) } | Sort-Object)
     $wantAddr = @($allow | ForEach-Object { Normalize-Address $_ } | Sort-Object)
     $same = ($haveAddr -join ',') -eq ($wantAddr -join ',') -and (@($rule.LocalPorts) -join ',') -eq "$port" -and
-      "$($rule.Action)" -eq 'Allow' -and "$($rule.Direction)" -eq 'Inbound' -and "$($rule.Enabled)" -eq 'True'
-    if ($same) { Say 'ok' "wsl firewall: $ruleName allows TCP $port from $($allow -join ', ')"; return }
-    if ($Check) { Say 'drift' "wsl firewall: $ruleName differs from TCP $port from $($allow -join ', ')"; return }
-    Set-NetFirewallHyperVRule -Name $ruleName -Direction Inbound -Protocol TCP -LocalPorts $port -RemoteAddresses ($allow -join ',') -Action Allow -Enabled True | Out-Null
-    Say 'changed' "wsl firewall: $ruleName set to TCP $port from $($allow -join ', ')"
+      "$($rule.Action)" -eq 'Allow' -and "$($rule.Direction)" -eq 'Inbound' -and "$($rule.Enabled)" -eq 'True' -and
+      "$($rule.Profiles)" -eq 'Private' -and "$($rule.Protocol)" -eq 'TCP' -and "$($rule.VMCreatorId)" -ieq $wslVmCreator
+    if ($same) { Say 'ok' "wsl firewall: $ruleName allows TCP $port from $joined"; return }
+    if ($Check) { Say 'drift' "wsl firewall: $ruleName differs from TCP $port from $joined"; return }
+    Set-NetFirewallHyperVRule -Name $ruleName -Direction Inbound -Protocol TCP -LocalPorts $port -RemoteAddresses $allow -Profiles Private -Action Allow -Enabled True | Out-Null
+    Say 'changed' "wsl firewall: $ruleName set to TCP $port from $joined"
     return
   }
   if ($Check) { Say 'drift' "wsl firewall: $ruleName is missing"; return }
-  New-NetFirewallHyperVRule -Name $ruleName -DisplayName $display -Direction Inbound -VMCreatorId $wslVmCreator -Protocol TCP -LocalPorts $port -RemoteAddresses ($allow -join ',') -Profiles Private -Action Allow | Out-Null
-  Say 'changed' "wsl firewall: $ruleName created, TCP $port from $($allow -join ', ')"
+  New-NetFirewallHyperVRule -Name $ruleName -DisplayName $display -Direction Inbound -VMCreatorId $wslVmCreator -Protocol TCP -LocalPorts $port -RemoteAddresses $allow -Profiles Private -Action Allow | Out-Null
+  Say 'changed' "wsl firewall: $ruleName created, TCP $port from $joined"
 }
 
 function Sync-WslFirewall($cfg) {
   $allow = @($cfg.allow | Where-Object { $_ })
   if ($allow.Count -eq 0) {
     Say 'error' 'wsl firewall: no allowed subnet (set WSL_ALLOW_SUBNETS in ~/.config/dotfiles/win-sync-NAME.env on the Mac): no rule is opened'
+    return
+  }
+  $wide = @($allow | Where-Object { $_ -ieq 'Any' -or $_ -eq '*' -or $_ -match '/0+$' })
+  if ($wide.Count -gt 0) {
+    Say 'error' "wsl firewall: allow holds a match-everything entry ($($wide -join ', ')): no rule is opened"
     return
   }
   Sync-WslFirewallRule 'dotfiles-wsl-ssh' 'dotfiles WSL sshd' ([int]$cfg.sshPort) $allow
