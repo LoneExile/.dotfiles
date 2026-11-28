@@ -123,6 +123,13 @@
       url = "github:nix-community/home-manager/release-25.11";
       inputs.nixpkgs.follows = "nixpkgs-nixos";
     };
+
+    # NixOS-WSL: the base of the WSL2 distro of a Windows machine (the agent role on top). It follows
+    # nixpkgs-nixos, and its release branch matches nixos-25.11.
+    nixos-wsl = {
+      url = "github:nix-community/NixOS-WSL/release-25.11";
+      inputs.nixpkgs.follows = "nixpkgs-nixos";
+    };
   };
 
   outputs = {self, ...} @ inputs: let
@@ -169,6 +176,12 @@
       };
     };
 
+    # Every Windows machine that gets a NixOS-WSL distro, keyed by name: nixosConfigurations.<name>-wsl.
+    # Its values (ssh port, image, ...) are hosts/windows/<name>/wsl.json, read by hosts/windows/<name>/wsl.nix.
+    wslHosts = {
+      rex = {};
+    };
+
     # What every NixOS guest role is built from.
     guestModules = [inputs.disko.nixosModules.disko ./hosts/nixos/proxmox-guest];
   in {
@@ -196,17 +209,35 @@
       builtins.mapAttrs (hostname: host: lib.mkLinuxHome ({inherit hostname;} // host))
       linuxHosts;
 
-    # The clean NixOS guest for Proxmox VMs: the role a VM entry gets without a `role`.
-    nixosConfigurations.proxmox-guest = inputs.nixpkgs-nixos.lib.nixosSystem {
-      specialArgs = {inherit stateVersion;};
-      modules = guestModules;
-    };
+    nixosConfigurations =
+      {
+        # The clean NixOS guest for Proxmox VMs: the role a VM entry gets without a `role`.
+        proxmox-guest = inputs.nixpkgs-nixos.lib.nixosSystem {
+          specialArgs = {inherit stateVersion;};
+          modules = guestModules;
+        };
 
-    # The same guest with the agent-dev module on: the role `agent` of a VM entry.
-    nixosConfigurations.proxmox-agent = inputs.nixpkgs-nixos.lib.nixosSystem {
-      specialArgs = {inherit stateVersion;};
-      modules = guestModules ++ [self.nixosModules.agent-dev {dotfiles.agent.enable = true;}];
-    };
+        # The same guest with the agent-dev module on: the role `agent` of a VM entry.
+        proxmox-agent = inputs.nixpkgs-nixos.lib.nixosSystem {
+          specialArgs = {inherit stateVersion;};
+          modules = guestModules ++ [self.nixosModules.agent-dev {dotfiles.agent.enable = true;}];
+        };
+      }
+      # The agent role as a NixOS-WSL distro on a Windows machine: one per wslHosts entry.
+      // inputs.nixpkgs-nixos.lib.mapAttrs' (
+        name: _:
+          inputs.nixpkgs-nixos.lib.nameValuePair "${name}-wsl" (inputs.nixpkgs-nixos.lib.nixosSystem {
+            specialArgs = {inherit stateVersion;};
+            modules = [
+              inputs.nixos-wsl.nixosModules.wsl
+              self.nixosModules.agent-dev
+              {dotfiles.agent.enable = true;}
+              ./hosts/nixos/wsl-guest
+              (./hosts/windows + "/${name}/wsl.nix")
+            ];
+          })
+      )
+      wslHosts;
 
     # Pickable on its own: import it, then set dotfiles.agent.enable (and the piece options).
     nixosModules.agent-dev = import ./modules/nixos/agent-dev.nix inputs;

@@ -1,0 +1,25 @@
+{
+  "distro": "NixOS",
+  "image": {
+    "version": "2511.7.1",
+    "url": "https://github.com/nix-community/NixOS-WSL/releases/download/2511.7.1/nixos.wsl",
+    "sha256": "d73e9e776c4332748ad25a71fbbdf6f8bc02b3ccf52b6edaaf21444c39f448b5"
+  },
+  "wslMsi": {
+    "version": "3.0.5.0",
+    "url": "https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi",
+    "sha256": "2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa"
+  },
+  "installPath": null,
+  "minFreeGB": 100,
+  "sshPort": 2222,
+  "llm": {
+    "port": 8090,
+    "expose": false
+  },
+  "wslconfig": {
+    "memory": null,
+    "swap": null,
+    "processors": null
+  }
+}

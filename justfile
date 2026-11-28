@@ -283,6 +283,11 @@ test-roles:
   @echo "🔒 Checking the roles..."
   bash infra/roles-check.sh
 
+# Guard the WSL guests: rex-wsl stays confined (no wheel, no interop, sshd on TCP 2222 by key only; evaluates the flake, no WSL)
+test-wsl:
+  @echo "🔒 Checking the WSL guests..."
+  bash infra/wsl-check.sh
+
 # Plan the Proxmox VMs, with secrets from OpenBao through secretspec
 infra-plan *ARGS:
   cd "{{infra_unit}}" && SECRETSPEC_FILE="{{infra_dir}}/secretspec.toml" SECRETSPEC_REASON="dotfiles infra" secretspec run -- terragrunt plan {{ARGS}}
@@ -339,6 +344,7 @@ check:
   @echo "🔍 Checking flake configuration..."
   nix flake check --no-build
   @hosts=$(nix eval --raw .#homeConfigurations --apply 'h: builtins.concatStringsSep " " (builtins.attrNames h)') || exit 1; for h in $hosts; do nix eval --raw ".#homeConfigurations.$h.activationPackage.drvPath" >/dev/null || exit 1; echo "homeConfigurations.$h evaluates"; done
+  @cfgs=$(nix eval --raw .#nixosConfigurations --apply 'c: builtins.concatStringsSep " " (builtins.filter (n: builtins.match ".*-wsl" n != null) (builtins.attrNames c))') || exit 1; for c in $cfgs; do nix eval --raw ".#nixosConfigurations.$c.config.system.build.toplevel.drvPath" >/dev/null || exit 1; echo "nixosConfigurations.$c evaluates"; done
   @! git grep -nE '/Users/[A-Za-z0-9._-]+' || { echo "hardcoded /Users/<name> above: use \$HOME, ~ or config.home.homeDirectory"; exit 1; }
 
 # Format all Nix files
@@ -367,7 +373,7 @@ test-secrets:
   bash home/secretspec/materialize_test.sh
 
 # Run all validation checks
-validate: check fmt-check lint deadnix test-secrets test-infra test-roles
+validate: check fmt-check lint deadnix test-secrets test-infra test-roles test-wsl
   @echo "✅ All validation checks completed!"
 
 ### Documentation
