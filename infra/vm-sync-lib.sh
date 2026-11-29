@@ -183,3 +183,29 @@ vm_unsync() {
   esac
   sync_remote "$repo" "$ip" unsync || sync_die "could not remove what vm-sync placed in the home of $sync_user: not changing the role (fix the cause above, then deploy again)"
 }
+
+vm_mason_update_die() {
+  printf 'vm-mason-update: %s\n' "$1" >&2
+  exit 1
+}
+
+# vm_mason_update NAME REPO IP: bring the Mason language servers of the agent user (sync_user) at IP to the Mason registry's
+# current versions with REPO's infra/vm-mason-update-remote.sh (README: Updating the servers). The host key must be pinned: one
+# that is not, or that changed, is refused before anything is sent. The remote script travels base64-encoded in the command, as
+# sync_remote sends vm-sync-remote.sh. Returns the remote script's exit status; a connection that ssh loses (255) exits 1.
+# infra/vm-mason-update.sh calls it, and so does the homelab repo for its nixos-homelab VM, from the dotfiles revision its
+# flake.lock pins: keep the name and the arguments.
+vm_mason_update() {
+  local name=$1 repo=$2 ip=$3 b64 cmd rc=0
+  case $(sync_host_key_state "$ip" "$sync_user") in
+    pinned) ;;
+    unpinned | changed) vm_mason_update_die "the host key of $name is not pinned in ~/.ssh/known_hosts, or it changed: check that $ip is $name, pin its key, then run this again" ;;
+    *) vm_mason_update_die "cannot log in to $name as $sync_user (is the VM up and unlocked?)" ;;
+  esac
+  b64=$(base64 <"$repo/infra/vm-mason-update-remote.sh" | tr -d '\n') || vm_mason_update_die "cannot read $repo/infra/vm-mason-update-remote.sh"
+  [ -n "$b64" ] || vm_mason_update_die "$repo/infra/vm-mason-update-remote.sh is empty"
+  cmd='d=$(mktemp -d) && trap '"'"'rm -rf "$d"'"'"' EXIT && printf %s '"'$b64'"' | base64 -d >"$d/r.sh" && bash "$d/r.sh"'
+  ssh "${sync_ssh_opts[@]}" "$sync_user@$ip" "$cmd" || rc=$?
+  [ "$rc" -ne 255 ] || vm_mason_update_die "lost the ssh connection to $name (status 255): run this again; what was already installed stays"
+  return "$rc"
+}
