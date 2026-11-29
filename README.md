@@ -606,8 +606,8 @@ LAN, VPN or WARP, whatever your network needs:
 
 - OpenBao, `https://openbao.home.0dl.me`: every recipe.
 - The Proxmox API, `<endpoint>` on TCP 8006: plan and apply.
-- The state store, `<endpoint>:<port>` of the RustFS: every recipe that reads the state (plan, apply, `vm-install`, `vm-deploy`, `vm-unlock`, `vm-vault-tunnel`).
-- The VM: TCP 22 (ssh, `vm-install`, `vm-deploy`, `vm-sync`, `vm-vault-tunnel`), TCP 2222 while it waits in the initrd (`vm-unlock`), UDP 8376 for Tern (role agent).
+- The state store, `<endpoint>:<port>` of the RustFS: every recipe that reads the state (plan, apply, `vm-install`, `vm-deploy`, `vm-unlock`, `vm-vault-tunnel`, `vm-mason-update`).
+- The VM: TCP 22 (ssh, `vm-install`, `vm-deploy`, `vm-sync`, `vm-vault-tunnel`, `vm-mason-update`), TCP 2222 while it waits in the initrd (`vm-unlock`), UDP 8376 for Tern (role agent).
 - The jumphost: TCP 22, through the Mac's ssh entry `jumphost_server` (`vm-jumphost-authorize`).
 - The public Hindsight URL: HTTPS (`vm-sync` checks `/health` with the VM's key before it writes anything).
 
@@ -1634,6 +1634,23 @@ The user service `mason-lsp-install` (`home/linux/mason-lsp-install.sh`):
 - A listed server that you remove by hand is not put back while the list is the same (the stamp matches), but a wiped `packages` directory is rebuilt, as the plugin install rebuilds a missing `node_modules`.
 - The service writes under `~/.local/share/nvim/mason` (Mason's data, where the bridge looks), `~/.local/state/nvim` (its two log files) and `~/.local/state/dotfiles` (the stamp).
 - npm, go and cargo caches, nvim's own cache and go's telemetry file go to a work directory under `~/.cache/dotfiles` (through `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `npm_config_cache`, `GOPATH`, `CARGO_HOME`). It is removed at the end, also after a failure and also when a killed run left one: they were about 900 MB.
+
+#### Updating the servers
+
+The service installs only what is missing, so a deploy never updates a server that is already installed. On the Mac:
+
+```sh
+just vm-mason-update <name>
+```
+
+- `infra/vm-mason-update.sh` finds the address and the role as `vm-sync` does (the clean role is refused) and needs the VM's host key pinned, with the same ssh options. It sends `infra/vm-mason-update-remote.sh`, which runs as the agent user. The address is never printed.
+- On the VM it only reads `mason-lsp-install` (`systemctl --user cat` and `show`): the Neovim, init file and package list of its `ExecStart`, the `PATH` and `MASON_NVIM` of its `Environment`. It refuses while the unit runs (its install holds Mason's lock) and when the Mason option is not deployed.
+- One headless Neovim with that init file refreshes the registry (what `:MasonUpdate` does) and prints the installed and latest version of each package. On the VM only a `MasonInstall` refreshes the cached registry otherwise, and the service runs one only for a missing server, so against that cache every server looks current. A failed refresh, or an answer that misses a package, installs nothing.
+- Only the packages whose installed version is not the latest get their own `MasonInstall`, which installs the registry's version over the old one. Mason builds it in a temporary directory and replaces the old install only after that worked (`promote_cwd` in mason.nvim's installer context), so a failed update keeps the old server. A second query checks each package that was installed.
+- It prints `<name> <old> -> <new>` for each update and exits 1 naming each failure: a failed install, a version that did not change, a package that the registry no longer has (left as it is). Mason's own output of an install (about 2000 lines for the 19 servers, with an "Error detected" line from nvim even when the install works) goes to a log in the work directory, and its last 40 lines are shown only when that install fails.
+- The caches go to `~/.cache/dotfiles/mason-lsp-update`, removed at the end, as in the service. Nothing is uninstalled. The unit, its stamp and servers that you installed by hand outside the list are left alone.
+- The first run on a VM whose registry cache was a few weeks old updated 8 of the 19 servers in about 70 s.
+- Restart open omp sessions afterwards: a server that omp started before the update stays the old one until omp starts it again.
 
 #### The PATH of the install service
 

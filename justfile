@@ -246,9 +246,9 @@ gc:
   nix-collect-garbage -d
 
 ### Proxmox NixOS VMs
-# Test the leak check, the vault map helpers, the VM identity files, the VM roles, the VM sync, the plugin and Mason capture and install scripts, the Docker start step, the Docker contexts, the ssh key and lazydocker bridge of the jumphost piece, the jumphost authorization, the vault tunnel, the interactive zsh of the agent role, its writable config copies, the seed of the user's own omp and the Windows host sync and key authorization (no network, no vault)
+# Test the leak check, the vault map helpers, the VM identity files, the VM roles, the VM sync, the plugin and Mason capture and install scripts, the Mason update, the Docker start step, the Docker contexts, the ssh key and lazydocker bridge of the jumphost piece, the jumphost authorization, the vault tunnel, the interactive zsh of the agent role, its writable config copies, the seed of the user's own omp and the Windows host sync and key authorization (no network, no vault)
 test-infra:
-  @echo "🔎 Testing the infra leak check, vault map helpers, VM identity files, VM roles, VM sync, plugin and Mason scripts, vault tunnel and writable config copies..."
+  @echo "🔎 Testing the infra leak check, vault map helpers, VM identity files, VM roles, VM sync, plugin and Mason scripts, Mason update, vault tunnel and writable config copies..."
   bash infra/leak-check_test.sh
   bash infra/vault-map_test.sh
   bash infra/vm-identity_test.sh
@@ -277,6 +277,7 @@ test-infra:
   bash home/linux/lazydocker-ssh_test.sh
   bash infra/vm-jumphost-authorize_test.sh
   bash infra/vm-vault-tunnel_test.sh
+  bash infra/vm-mason-update_test.sh
 
 # Guard the roles: proxmox-guest stays clean (TCP 22 only, no user), proxmox-agent stays confined (evaluates the flake, no VM)
 test-roles:
@@ -337,6 +338,12 @@ vm-vault-tunnel name:
   #!/usr/bin/env bash
   set -euo pipefail
   bash "{{infra_dir}}/vm-vault-tunnel.sh" {{quote(name)}} "{{justfile_directory()}}"
+
+# Bring the agent VM's Mason language servers (home/omp/mason-lsp.txt) to the Mason registry's current versions: refreshes the registry, reinstalls only the servers behind it, then checks them (the service installs only missing ones; the Mason option of the agent role must be deployed)
+vm-mason-update name:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  bash "{{infra_dir}}/vm-mason-update.sh" {{quote(name)}} "{{justfile_directory()}}"
 
 ### Development and Validation
 # Check flake syntax and build without switching
