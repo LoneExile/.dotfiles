@@ -90,6 +90,13 @@
       "headers": {
         "Authorization": "Bearer ${TUDUDI_API_KEY}"
       }
+    },
+    "openpencil": {
+      "type": "http",
+      "url": "https://openpencil.0dl.me/mcp",
+      "headers": {
+        "Authorization": "Bearer ${OPENPENCIL_MCP_KEY}"
+      }
     }
   },
   "disabledServers": []
