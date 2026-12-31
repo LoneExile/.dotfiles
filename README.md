@@ -596,7 +596,7 @@ These rules hold for every `secretspec` command in the sections below.
 First do [New machine](#new-machine): `just openbao-login`, then `just home` (or `just switch`). That brings:
 
 - the tools this stack runs: `terragrunt`, `opentofu`, `bao`, `rsync` and `aws` (`secretspec` is the cargo binary of [New machine](#new-machine) step 2; `jq`, `openssl` and `ssh` come with macOS);
-- the SSH key `~/.ssh/id_ed25519`, written from the vault, which logs in to the VMs.
+- the SSH key `~/.ssh/id_ed25519`, written from the vault, which logs in to the VMs. The synced key `~/.ssh/id_ed25519` also lies on the VM, so GitHub gets one key per computer.
 
 Nothing else is seeded locally. Any Mac that did this and can reach everything below can plan, apply, `vm-install` and `vm-deploy` (they read addresses from the state). They fail while the state store is unreachable.
 

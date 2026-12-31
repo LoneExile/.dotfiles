@@ -707,6 +707,9 @@ in {
       "github.com" = {
         HostName = "ssh.github.com";
         Port = 443;
+        # The synced key ~/.ssh/id_ed25519 also lies on the VM, so GitHub gets one key per computer.
+        IdentityFile = ["~/.ssh/id_ed25519_github" "~/.ssh/id_ed25519"];
+        IdentitiesOnly = "yes";
       };
 
       ## office
